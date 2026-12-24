@@ -668,6 +668,25 @@ TEST(gateway, html_form_skips_comments_and_script_text) {
     CHECK_EQ(f.fields[0].second, std::string("a>b"));
 }
 
+TEST(gateway, cleartext_http_is_only_allowed_for_loopback) {
+    const std::string dir = tmp_dir("https");
+    gp::SecurityOptions opts;
+    gp::gateway::GatewayConfig cfg;
+    cfg.gateway_host = "gw.example.com";
+    for (const char* url : {"http://gw.example.com", "http://127.0.0.1.example.com",
+                            "http://127.0.0.1:80@gw.example.com", "https://user@gw.example.com"}) {
+        cfg.base_url = url;
+        std::string err;
+        CHECK(!gp::gateway::GatewayClient::create(opts, cfg, dir, &err));
+        CHECK(!err.empty());
+    }
+    for (const char* url : {"http://127.0.0.1:8080", "http://localhost", "http://[::1]:80",
+                            "https://gw.example.com:8443"}) {
+        cfg.base_url = url;
+        CHECK(gp::gateway::GatewayClient::create(opts, cfg, dir) != nullptr);
+    }
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }

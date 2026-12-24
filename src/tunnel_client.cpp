@@ -174,7 +174,8 @@ bool TunnelClient::connect(const TunnelConfig& cfg, const std::string& cookie_he
             *err = verr;
         return false;
     }
-    GP_TRACE("tunnel: connecting to ", cfg.endpoint_url, " (proto=", cfg.proto, ")");
+    GP_TRACE("tunnel: connecting to ", trace::redact_url(cfg.endpoint_url), " (proto=", cfg.proto,
+             ")");
 
     decisions_.clear();
     metadata_ = SessionMetadata{};

@@ -369,7 +369,8 @@ bool ClientFlow::finish_connect_and_tunnel(TransportFactory transport, std::stri
         tcfg.endpoint_url = impl_->gw->tunnel_endpoint();
         std::string cookie_header =
             cookie_header_for(impl_->gw->store(), impl_->gw->tunnel_endpoint());
-        GP_TRACE("flow: tunnel connect: ", tcfg.endpoint_url, " (proto=", tcfg.proto, ")");
+        GP_TRACE("flow: tunnel connect: ", trace::redact_url(tcfg.endpoint_url),
+                 " (proto=", tcfg.proto, ")");
         if (!impl_->tunnel->connect(tcfg, cookie_header, &step_err)) {
             if (err)
                 *err = "tunnel: " + step_err;

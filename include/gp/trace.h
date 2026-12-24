@@ -32,6 +32,12 @@ void set_sink(Sink sink);
 // True when a sink is installed.
 bool enabled();
 
+// A URL or path without its query and fragment: session secrets (IKEY=...,
+// key=...) travel there and must not reach traces or error messages.
+inline std::string redact_url(const std::string& url) {
+    return url.substr(0, url.find_first_of("?#"));
+}
+
 // Deliver one line to the sink; a no-op when disabled. The line must not
 // contain a newline.
 void emit(const std::string& line);
