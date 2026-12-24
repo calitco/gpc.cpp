@@ -160,10 +160,10 @@ void serve_h2(SSL* ssl) {
             const bool request_headers = byte(3) == 1;
             pos += 9 + len;
             if (request_headers) {
-                frame(4, 1, 0, "");                    // SETTINGS ack
+                frame(4, 1, 0, "");                      // SETTINGS ack
                 frame(1, 4, 1, std::string(1, '\x88'));  // HEADERS, END_HEADERS
-                frame(0, 1, 1, "ok");                  // DATA, END_STREAM
-                SSL_read(ssl, buf, sizeof buf);        // client's ack / goaway
+                frame(0, 1, 1, "ok");                    // DATA, END_STREAM
+                SSL_read(ssl, buf, sizeof buf);          // client's ack / goaway
                 return;
             }
         }
@@ -177,8 +177,8 @@ void serve_h2(SSL* ssl) {
 int select_h2(SSL*, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
               unsigned int inlen, void*) {
     static const unsigned char h2[] = {2, 'h', '2'};
-    if (SSL_select_next_proto(const_cast<unsigned char**>(out), outlen, h2, sizeof h2, in,
-                              inlen) != OPENSSL_NPN_NEGOTIATED)
+    if (SSL_select_next_proto(const_cast<unsigned char**>(out), outlen, h2, sizeof h2, in, inlen) !=
+        OPENSSL_NPN_NEGOTIATED)
         return SSL_TLSEXT_ERR_NOACK;
     return SSL_TLSEXT_ERR_OK;
 }

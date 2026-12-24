@@ -791,8 +791,7 @@ bool GatewayClient::saml_login(const std::string& payload, const std::string& re
     std::vector<std::pair<std::string, std::string>> fields = {{field_name, payload}};
     std::string url = cfg_.base_url + return_path;
     GP_TRACE("saml_login: posting callback payload to ", trace::redact_url(return_path), " as '",
-             field_name, "' (",
-             payload.size(), " bytes)");
+             field_name, "' (", payload.size(), " bytes)");
     http::HttpResponse res;
     bool first_hop = true;
     for (int hop = 0;; ++hop) {

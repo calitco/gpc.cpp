@@ -34,7 +34,7 @@ void on_signal(int) {
 // The first Ctrl-C or SIGTERM cancels cleanly. SA_RESETHAND restores the
 // default action, so a second one kills the process.
 void install_signal_handlers() {
-    struct sigaction sa {};
+    struct sigaction sa{};
     sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = SA_RESETHAND;
@@ -182,8 +182,7 @@ int main(int argc, char** argv) {
         const int failures = flow->renewal_failures();
         if (failures != failures_shown && !flow->session_expired()) {
             failures_shown = failures;
-            std::cerr << "gpclient: session renewal failed: " << flow->last_renewal_error()
-                      << "\n";
+            std::cerr << "gpclient: session renewal failed: " << flow->last_renewal_error() << "\n";
         }
     }
     if (flow->session_expired()) {

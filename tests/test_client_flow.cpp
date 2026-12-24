@@ -7,13 +7,12 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
-
-#include <csignal>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <csignal>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -602,7 +601,6 @@ TEST(clientflow, missing_tunnel_backend_reports_clearly) {
     CHECK(err.find("--no-tunnel") != std::string::npos);
     CHECK_EQ(gw.totals(), 0);  // no credentials for a session that cannot start
 }
-
 
 TEST(clientflow, no_tunnel_mode_stops_at_endpoint) {
     GatewayFixture gw;

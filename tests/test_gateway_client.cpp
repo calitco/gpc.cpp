@@ -6,9 +6,9 @@
 #include <gp/gateway_client.h>
 #include <gp/security_options.h>
 
+#include <atomic>
 #include <cctype>
 #include <cstdlib>
-#include <atomic>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -398,12 +398,10 @@ void start_fixture_gateway(MultiServer& srv, const std::string& connect_mode) {
         [connect_mode, connects](int cfd, const std::string& raw) {
             auto req = parse_request(raw);
             std::string resp;
-            const bool is_connect =
-                req.method == "POST" && req.path.rfind("/sslvpn/conn", 0) == 0;
+            const bool is_connect = req.method == "POST" && req.path.rfind("/sslvpn/conn", 0) == 0;
             const bool expired = is_connect && ++*connects > 1;
             const bool bounce =
-                (connect_mode == "portal-bounce" &&
-                 req.path.rfind("/portal/index.html", 0) == 0) ||
+                (connect_mode == "portal-bounce" && req.path.rfind("/portal/index.html", 0) == 0) ||
                 (connect_mode == "connect-bounce" && is_connect) ||
                 (connect_mode == "expire-redirect" && expired);
             if (bounce) {
@@ -414,8 +412,8 @@ void start_fixture_gateway(MultiServer& srv, const std::string& connect_mode) {
             if ((connect_mode == "expire-page" && expired) ||
                 (connect_mode.rfind("badpw", 0) == 0 && req.method == "POST" &&
                  req.path.rfind("/sslvpn-login", 0) == 0)) {
-                resp = http_response(200, connect_mode == "badpw-hidden" ? kLoginHtml
-                                                                         : kPasswordHtml);
+                resp =
+                    http_response(200, connect_mode == "badpw-hidden" ? kLoginHtml : kPasswordHtml);
                 gp::net::send_all(cfd, resp.data(), resp.size());
                 return;
             }

@@ -28,8 +28,8 @@ inline bool drain(int fd, std::string& out, std::size_t cap) {
         const ssize_t n = ::read(fd, buf, sizeof buf);
         if (n > 0) {
             const std::size_t space = out.size() < cap ? cap - out.size() : 0;
-            out.append(buf, static_cast<std::size_t>(n) < space ? static_cast<std::size_t>(n)
-                                                                : space);
+            out.append(buf,
+                       static_cast<std::size_t>(n) < space ? static_cast<std::size_t>(n) : space);
         } else if (n == 0) {
             return true;
         } else if (errno != EINTR) {
