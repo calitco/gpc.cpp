@@ -12,41 +12,9 @@
 #include <csignal>
 #include <cstring>
 
+#include "process_util.h"
+
 namespace gp::posture {
-
-namespace {
-
-long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
-// Drain a non-blocking pipe fd into out, honoring the cap (data beyond the
-// cap is read and discarded so a chatty child never blocks on a full pipe).
-void drain(int fd, std::string& out, size_t cap) {
-    char buf[8192];
-    for (;;) {
-        ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
-                return;
-            return;  // treat other errors as EOF
-        }
-        if (n == 0)
-            return;
-        size_t space = out.size() < cap ? cap - out.size() : 0;
-        if (static_cast<size_t>(n) <= space) {
-            out.append(buf, static_cast<size_t>(n));
-        } else {
-            out.append(buf, space);  // keep the first `space` bytes, drop the rest
-        }
-    }
-}
-
-}  // namespace
 
 CheckResult run_check(const CheckConfig& cfg) {
     CheckResult res;
@@ -55,9 +23,9 @@ CheckResult run_check(const CheckConfig& cfg) {
         return res;
     }
 
-    int out_pipe[2];
-    int err_pipe[2];
-    int exec_pipe[2];
+    int out_pipe[2] = {-1, -1};
+    int err_pipe[2] = {-1, -1};
+    int exec_pipe[2] = {-1, -1};
     if (pipe(out_pipe) != 0 || pipe(err_pipe) != 0 || pipe(exec_pipe) != 0) {
         res.spawn_failed = true;
         for (int fd :
@@ -116,61 +84,51 @@ CheckResult run_check(const CheckConfig& cfg) {
     ::close(err_pipe[1]);
     ::close(exec_pipe[1]);
 
-    const long long deadline = now_ms() + cfg.timeout_ms;
+    // Wait for the child to exit, not just for its pipes to close: a script may
+    // redirect its output and keep working.
+    const long long deadline = proc::now_ms() + cfg.timeout_ms;
+    long long drain_until = 0;  // after exit: background children may hold pipes
     bool out_eof = false;
     bool err_eof = false;
     bool reaped = false;
     int status = 0;
 
-    while (!(reaped && out_eof && err_eof)) {
-        if (now_ms() >= deadline) {
+    for (;;) {
+        if (!reaped) {
+            int st = 0;
+            const pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) {
+                reaped = true;
+                status = st;
+                drain_until = proc::now_ms() + 200;
+            } else if (r < 0 && errno != EINTR) {
+                break;
+            }
+        }
+        if (reaped && ((out_eof && err_eof) || proc::now_ms() >= drain_until))
+            break;
+        if (!reaped && proc::now_ms() >= deadline) {
             ::kill(pid, SIGKILL);
             res.timed_out = true;
             break;
         }
+
         struct pollfd pfs[2];
-        int nfds = 0;
+        nfds_t nfds = 0;
         if (!out_eof)
             pfs[nfds++] = {out_pipe[0], POLLIN, 0};
         if (!err_eof)
             pfs[nfds++] = {err_pipe[0], POLLIN, 0};
-        if (nfds == 0)
+        // With both pipes closed this simply sleeps until the next check.
+        if (poll(pfs, nfds, 10) < 0 && errno != EINTR)
             break;
-
-        long long remaining = deadline - now_ms();
-        int pr = poll(pfs, static_cast<nfds_t>(nfds),
-                      remaining > 1000 ? 1000 : static_cast<int>(remaining));
-        if (pr < 0) {
-            if (errno == EINTR)
+        for (nfds_t k = 0; k < nfds; ++k) {
+            if (!(pfs[k].revents & (POLLIN | POLLHUP | POLLERR)))
                 continue;
-            break;
-        }
-        for (int k = 0; k < nfds; ++k) {
-            if (!(pfs[k].revents & (POLLIN | POLLHUP)))
-                continue;
-            int fd = pfs[k].fd;
-            bool* eof_flag = (fd == out_pipe[0]) ? &out_eof : &err_eof;
-            std::string* sink = (fd == out_pipe[0]) ? &res.stdout_text : &res.stderr_text;
-            if (*eof_flag)
-                continue;
-            drain(fd, *sink, cfg.max_output_bytes);
-            // Accurate EOF probe: after draining everything available, a pipe whose
-            // writer closed returns 0 immediately; a live writer yields EAGAIN.
-            char probe;
-            ssize_t n = ::read(fd, &probe, 1);
-            if (n == 0) {
-                *eof_flag = true;
-            } else if (n > 0 && sink->size() < cfg.max_output_bytes) {
-                sink->push_back(probe);
-            }
-        }
-        int st = 0;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) {
-            reaped = true;
-            status = st;
-        } else if (r < 0 && errno != EINTR) {
-            break;
+            const bool is_out = pfs[k].fd == out_pipe[0];
+            std::string& sink = is_out ? res.stdout_text : res.stderr_text;
+            if (proc::drain(pfs[k].fd, sink, cfg.max_output_bytes))
+                (is_out ? out_eof : err_eof) = true;
         }
     }
 

@@ -1,4 +1,8 @@
 // Tests for gp::gui — URL-via-stdin launch protocol (H-3 fix), deadline kill.
+#include <sys/resource.h>
+
+#include <chrono>
+
 #include "gp/gui.h"
 #include "test_framework.h"
 
@@ -57,6 +61,48 @@ TEST(gui, missing_program_reports_spawn_failure) {
     GuiResult r = gp::gui::launch(cfg, kUrl);
     CHECK(r.spawn_failed);
     CHECK(!r.completed);
+}
+
+// A child that exits without reading its stdin must not kill us (SIGPIPE).
+TEST(gui, child_that_does_not_read_is_not_fatal) {
+    GuiConfig cfg;
+    cfg.program = "/bin/true";
+    const std::string huge(1 << 20, 'x');  // more than a pipe buffer holds
+    GuiResult r = gp::gui::launch(cfg, huge);
+    CHECK(r.completed);
+    CHECK_EQ(r.exit_code, 0);
+}
+
+// Closing stdout early must not turn the wait into a busy loop.
+TEST(gui, closed_stdout_does_not_spin) {
+    GuiConfig cfg;
+    cfg.program = "/bin/sh";
+    cfg.args = {"-c", "read u; exec >&-; sleep 1"};
+    rusage before{}, after{};
+    getrusage(RUSAGE_SELF, &before);
+    GuiResult r = gp::gui::launch(cfg, kUrl);
+    getrusage(RUSAGE_SELF, &after);
+    CHECK(r.completed);
+    auto seconds = [](const rusage& u) {
+        return u.ru_utime.tv_sec + u.ru_stime.tv_sec +
+               (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6;
+    };
+    CHECK(seconds(after) - seconds(before) < 0.5);
+}
+
+TEST(gui, background_process_starts_and_stops) {
+    GuiConfig cfg;
+    cfg.program = "/bin/sh";
+    cfg.args = {"-c", "read u; sleep 30"};
+    const auto t0 = std::chrono::steady_clock::now();
+    auto p = gp::gui::GuiProcess::start(cfg, kUrl);
+    REQUIRE(p != nullptr);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));  // did not wait
+    p->stop();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+
+    cfg.program = "/nonexistent/gui-host";
+    CHECK(gp::gui::GuiProcess::start(cfg, kUrl) == nullptr);
 }
 
 int main() {

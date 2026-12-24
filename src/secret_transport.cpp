@@ -9,6 +9,8 @@
 #include <cstring>
 #include <sstream>
 
+#include "process_util.h"
+
 namespace gp::secrets {
 
 bool argv_contains_secret(const std::vector<std::string>& args,
@@ -63,22 +65,14 @@ bool spawn_with_stdin_secrets(const std::string& program, const std::vector<std:
 
     // Parent: hand over the secrets, close stdin for the child.
     ::close(pipefd[0]);
-    bool ok = true;
+    bool ok;
     std::ostringstream oss;
     for (const auto& s : secrets) {
         oss << s << "\n";
     }
     const std::string blob = oss.str();
-    const unsigned char* p = reinterpret_cast<const unsigned char*>(blob.data());
-    std::size_t off = 0;
-    while (off < blob.size()) {
-        ssize_t n = ::write(pipefd[1], p + off, blob.size() - off);
-        if (n <= 0) {
-            ok = false;
-            break;
-        }
-        off += static_cast<std::size_t>(n);
-    }
+    // A child that exits without reading must not kill us with SIGPIPE.
+    ok = proc::write_all_nosigpipe(pipefd[1], blob.data(), blob.size());
     ::close(pipefd[1]);
 
     int status = 0;

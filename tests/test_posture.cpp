@@ -1,5 +1,6 @@
 // Tests for gp::posture — argv-vector spawn (no shell), deadline kill,
 // output caps, exec-failure detection, key=value parsing.
+#include <chrono>
 #include <cstdio>
 
 #include "gp/posture.h"
@@ -86,6 +87,29 @@ TEST(posture, parse_key_value_parses_lines) {
     CHECK_EQ(m["gateway"], std::string("gp.example.com"));
     CHECK_EQ(m["os"], std::string(" Linux x86_64"));  // value keeps everything after first '='
     CHECK_EQ(m["url"], std::string("https://host/path?a=1&b=2"));
+}
+
+// A script that redirects its output and keeps working must be waited for.
+TEST(posture, redirected_output_is_not_killed) {
+    CheckConfig cfg;
+    cfg.program = "/bin/sh";
+    cfg.args = {"-c", "exec >/dev/null 2>&1; sleep 0.3; exit 0"};
+    CheckResult r = gp::posture::run_check(cfg);
+    CHECK(r.ok);
+    CHECK(!r.timed_out);
+    CHECK_EQ(r.exit_code, 0);
+}
+
+// A background child keeping the pipes open must not delay the verdict.
+TEST(posture, background_child_does_not_delay_the_result) {
+    CheckConfig cfg;
+    cfg.program = "/bin/sh";
+    cfg.args = {"-c", "echo ready; sleep 5 & exit 0"};
+    const auto t0 = std::chrono::steady_clock::now();
+    CheckResult r = gp::posture::run_check(cfg);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(2));
+    CHECK(r.ok);
+    CHECK_EQ(r.stdout_text, std::string("ready\n"));
 }
 
 int main() {
