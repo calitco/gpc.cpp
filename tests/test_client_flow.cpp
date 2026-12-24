@@ -6,6 +6,7 @@
 #include <gp/tunnel_client.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -335,6 +336,36 @@ TEST(clientflow, read_credentials_rejects_control_chars) {
     std::string err;
     CHECK(!read_credentials(iss, &c, &err));
     CHECK(err.find("control") != std::string::npos);
+}
+
+TEST(clientflow, password_keeps_surrounding_whitespace) {
+    std::istringstream iss("alice\r\n \tpass word \r\n");
+    Credentials c;
+    std::string err;
+    CHECK(read_credentials(iss, &c, &err));
+    CHECK_EQ(c.username, std::string("alice"));
+    CHECK_EQ(c.password, std::string(" \tpass word "));
+}
+
+TEST(clientflow, credentials_file_must_be_owner_only) {
+    const std::string path = "/tmp/gp_flow_creds." + std::to_string(::getpid());
+    FILE* f = std::fopen(path.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fputs("alice\nsecret\n", f);
+    std::fclose(f);
+    ClientConfig cfg;
+    cfg.credentials_file = path;
+    Credentials c;
+    std::string err;
+    for (mode_t mode : {0640, 0604, 0660, 0620}) {
+        REQUIRE(::chmod(path.c_str(), mode) == 0);
+        CHECK(!read_direct_credentials(cfg, &c, &err));
+        CHECK(err.find("permissions") != std::string::npos);
+    }
+    REQUIRE(::chmod(path.c_str(), 0600) == 0);
+    CHECK(read_direct_credentials(cfg, &c, &err));
+    CHECK_EQ(c.password, std::string("secret"));
+    ::unlink(path.c_str());
 }
 
 // ---------------------------------------------------------------------------

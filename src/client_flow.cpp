@@ -20,6 +20,13 @@ namespace gp::client {
 
 namespace {
 
+// A password line as typed: only the line ending is removed.
+std::string password_line(std::string s) {
+    while (!s.empty() && (s.back() == '\r' || s.back() == '\n'))
+        s.pop_back();
+    return s;
+}
+
 std::string trim(const std::string& s) {
     size_t b = s.find_first_not_of(" \t\r\n");
     if (b == std::string::npos)
@@ -78,7 +85,7 @@ bool read_credentials(std::istream& in, Credentials* out, std::string* err) {
     if (!std::getline(in, pass_line))
         return fail("credentials: missing password line");
     out->username = trim(user_line);
-    out->password = trim(pass_line);
+    out->password = password_line(pass_line);
     if (out->username.empty())
         return fail("credentials: empty username");
     if (out->password.empty())
@@ -106,7 +113,7 @@ bool read_credentials_file(const std::string& path, bool allow_insecure_permissi
     bool ok = true;
     if (::fstat(fd, &st) != 0) {
         ok = false;
-    } else if ((st.st_mode & S_IWGRP) || (st.st_mode & S_IROTH) || (st.st_mode & S_IWOTH)) {
+    } else if ((st.st_mode & 077) != 0) {  // owner-only, like the service key
         if (!allow_insecure_permissions) {
             ok = false;
             if (err)
@@ -149,7 +156,7 @@ bool read_direct_credentials(const ClientConfig& cfg, Credentials* out, std::str
                 *err = "password: missing line on stdin";
             return false;
         }
-        out->password = trim(pass_line);
+        out->password = password_line(pass_line);
         if (out->username.empty()) {
             if (err)
                 *err = "password: --user is required with --password-on-stdin";
