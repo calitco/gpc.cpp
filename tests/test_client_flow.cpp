@@ -437,6 +437,37 @@ TEST(clientflow, args_security_switches_passthrough) {
     CHECK(cfg.security.check_crl);
 }
 
+TEST(clientflow, args_numbers_are_not_truncated) {
+    for (const char* bad : {"4294967296", "2147483648", "99999999999999999999", "-1", " 5", "5x"}) {
+        for (const char* flag : {"--extend-interval-s", "--posture-timeout-ms"}) {
+            ClientConfig cfg;
+            std::string err;
+            CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", flag, bad}, cfg,
+                              &err));
+        }
+    }
+}
+
+TEST(clientflow, args_unknown_arguments_are_rejected_without_echoing_values) {
+    for (const char* bad : {"--check-clr", "--pin-cer", "--no-tunel", "-x"}) {
+        ClientConfig cfg;
+        std::string err;
+        CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", bad}, cfg, &err));
+        CHECK(err.find(bad) != std::string::npos);
+    }
+    for (const char* secret : {"--password=hunter22", "hunter22"}) {
+        ClientConfig cfg;
+        std::string err;
+        CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", secret}, cfg, &err));
+        CHECK(err.find("hunter22") == std::string::npos);
+    }
+    ClientConfig cfg;
+    std::string err;
+    CHECK(parse_args({"gpclient", "--gateway", "h", "--browser-auth", "--verbose",
+                      "--max-http-response", "10", "--ignore-tls-errors"},
+                     cfg, &err));
+}
+
 TEST(clientflow, args_invalid_interval) {
     ClientConfig cfg;
     std::string err;

@@ -7,7 +7,9 @@
 #include <unistd.h>
 
 #include <cctype>
+#include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <iostream>
 #include <sstream>
@@ -486,6 +488,19 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
         return false;
     };
 
+    // A positive int: no sign, no overflow, no silent truncation.
+    auto positive_int = [](const char* v, int* out_value) {
+        if (*v < '0' || *v > '9')
+            return false;
+        errno = 0;
+        char* end = nullptr;
+        const long n = std::strtol(v, &end, 10);
+        if (errno != 0 || *end != '\0' || n < 1 || n > INT_MAX)
+            return false;
+        *out_value = static_cast<int>(n);
+        return true;
+    };
+
     bool have_gateway = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -553,20 +568,14 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
             const char* v = next_value("--posture-timeout-ms");
             if (!v)
                 return false;
-            char* end = nullptr;
-            long ms = std::strtol(v, &end, 10);
-            if (end == v || *end != '\0' || ms <= 0)
+            if (!positive_int(v, &out.posture_check.timeout_ms))
                 return fail("invalid --posture-timeout-ms value: " + std::string(v));
-            out.posture_check.timeout_ms = static_cast<int>(ms);
         } else if (a == "--extend-interval-s") {
             const char* v = next_value("--extend-interval-s");
             if (!v)
                 return false;
-            char* end = nullptr;
-            long s = std::strtol(v, &end, 10);
-            if (end == v || *end != '\0' || s < 1)
+            if (!positive_int(v, &out.session_extend_interval_s))
                 return fail("invalid --extend-interval-s value: " + std::string(v));
-            out.session_extend_interval_s = static_cast<int>(s);
         } else if (a == "--callback-return-path") {
             const char* v = next_value("--callback-return-path");
             if (!v)
@@ -577,8 +586,16 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
             if (!v)
                 return false;
             out.callback_field_name = v;
+        } else if (const int arity = SecurityOptions::switch_arity(a); arity >= 0) {
+            i += arity;  // already parsed by SecurityOptions::from_args
+        } else if (a != "--verbose" && a != "-v" && a != "--help" && a != "-h") {
+            // A typo must not silently drop a protection. Do not echo anything
+            // that could be a secret (a stray value, or --x=value).
+            if (a.rfind("--", 0) != 0 && a.rfind('-', 0) != 0)
+                return fail("unexpected argument " + std::to_string(i) + " (see gpclient --help)");
+            return fail("unknown argument '" + a.substr(0, a.find('=')) +
+                        "' (see gpclient --help)");
         }
-        // Unknown arguments are intentionally ignored (callers own their flags).
     }
 
     if (!have_gateway)

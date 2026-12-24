@@ -17,6 +17,10 @@
 | `--check-crl` | **Strictening** (not leniency): require a valid, unexpired CRL for every non-root certificate in the chain; chains without one fail closed. | off |
 | `--crl-bundle <path>` | Load CRLs from this PEM file for `--check-crl` (otherwise only CRLs already in the trust store are used). | unset |
 
+Numeric values must be positive: 0 and negative values are refused, so a
+limit cannot be switched off. `gpclient` also refuses arguments it does not
+know, so a mistyped switch cannot silently drop a protection.
+
 The last two rows *strengthen* validation; they are listed here because they
 are likewise opt-in and off by default. There is deliberately **no** switch to
 disable the callback/auth-server token,
