@@ -73,7 +73,10 @@ OpenSslCertificateVerifier::OpenSslCertificateVerifier(const SecurityOptions& op
                 return;
             }
         }
-        if (X509_STORE_set_flags(impl_->store, X509_V_FLAG_CRL_CHECK) != 1) {
+        // CRL_CHECK alone checks only the leaf; CRL_CHECK_ALL extends it to
+        // the whole chain.
+        if (X509_STORE_set_flags(impl_->store,
+                                 X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) {
             impl_->broken = true;
             impl_->broken_reason = "cannot enable CRL checking";
             return;
@@ -157,7 +160,10 @@ VerifyResult OpenSslCertificateVerifier::verify(
 
     X509_STORE_CTX* ctx = X509_STORE_CTX_new();
     bool ok = false;
-    if (ctx && X509_STORE_CTX_init(ctx, impl_->store, x, untrusted) == 1) {
+    // The "ssl_server" defaults make the chain check require the server-auth
+    // purpose (extendedKeyUsage / keyUsage), as a TLS stack would.
+    if (ctx && X509_STORE_CTX_init(ctx, impl_->store, x, untrusted) == 1 &&
+        X509_STORE_CTX_set_default(ctx, "ssl_server") == 1) {
         if (X509_verify_cert(ctx) == 1) {
             int family = 0;
             if (is_ip_literal(host_or_ip, family)) {

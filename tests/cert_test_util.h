@@ -106,11 +106,25 @@ inline void make_ca(TestCert& c, const std::string& name) {
     OPENSSL_free(der);
 }
 
-// Leaf signed by `ca`. `sans` are DNS names. Optional explicit validity.
+// Intermediate CA (serial 7) signed by `parent`.
+inline void make_intermediate(TestCert& c, const TestCert& parent, const std::string& name) {
+    make_ca(c, name);  // self-signed first, then re-issue under the parent
+    ASN1_INTEGER_set(X509_get_serialNumber(c.cert), 7);
+    X509_set_issuer_name(c.cert, X509_get_subject_name(parent.cert));
+    X509_sign(c.cert, parent.key, EVP_sha256());
+    unsigned char* der = nullptr;
+    int len = i2d_X509(c.cert, &der);
+    c.der.assign(der, der + len);
+    OPENSSL_free(der);
+}
+
+// Leaf signed by `ca`. `sans` are DNS names. Optional explicit validity and
+// extendedKeyUsage (e.g. "serverAuth").
 inline void make_leaf(TestCert& c, const TestCert& ca, const std::string& cn,
                       const std::vector<std::string>& sans,
                       std::chrono::system_clock::time_point not_before = {},
-                      std::chrono::system_clock::time_point not_after = {}) {
+                      std::chrono::system_clock::time_point not_after = {},
+                      const char* eku = nullptr) {
     c.key = new_key();
     c.cert = X509_new();
     X509_set_version(c.cert, 2);
@@ -148,6 +162,12 @@ inline void make_leaf(TestCert& c, const TestCert& ca, const std::string& cn,
             X509V3_EXT_conf_nid(nullptr, &vctx, NID_subject_alt_name, san_value.c_str());
         X509_add_ext(c.cert, san, -1);
         X509_EXTENSION_free(san);
+    }
+
+    if (eku) {
+        X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, nullptr, NID_ext_key_usage, eku);
+        X509_add_ext(c.cert, ext, -1);
+        X509_EXTENSION_free(ext);
     }
 
     X509_sign(c.cert, ca.key, EVP_sha256());

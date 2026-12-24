@@ -230,6 +230,48 @@ TEST(cert, crl_check_disabled_by_default_keeps_old_behavior) {
     CHECK(d.accept);
 }
 
+TEST(cert, crl_check_covers_intermediates) {
+    Fixture f;
+    certtest::TestCert inter, leaf;
+    certtest::make_intermediate(inter, f.ca, "Test Intermediate");
+    certtest::make_leaf(leaf, inter, "gw.example.com", {"gw.example.com"});
+
+    auto verify = [&](const std::vector<std::vector<unsigned char>>& crls) {
+        std::string path = "/tmp/gp_crl_chain." + std::to_string(::getpid());
+        certtest::write_crl_pem(crls, path);
+        SecurityOptions opts;
+        opts.check_crl = true;
+        opts.ca_bundle_path = f.bundle_path;
+        opts.crl_bundle_path = path;
+        OpenSslCertificateVerifier v(opts);
+        Decision d = evaluate_peer_cert(opts, v, leaf.der, {inter.der}, "gw.example.com");
+        ::unlink(path.c_str());
+        return d.accept;
+    };
+    std::vector<unsigned char> root_ok, root_revokes_inter, inter_ok;
+    REQUIRE(certtest::make_crl(f.ca, {999}, &root_ok));
+    REQUIRE(certtest::make_crl(f.ca, {7}, &root_revokes_inter));  // intermediate serial
+    REQUIRE(certtest::make_crl(inter, {999}, &inter_ok));
+
+    CHECK(verify({root_ok, inter_ok}));
+    CHECK(!verify({root_revokes_inter, inter_ok}));  // revoked intermediate
+    CHECK(!verify({inter_ok}));                      // no CRL for the intermediate
+}
+
+TEST(cert, requires_server_auth_purpose) {
+    Fixture f;
+    certtest::TestCert server, client;
+    certtest::make_leaf(server, f.ca, "gw.example.com", {"gw.example.com"}, {}, {}, "serverAuth");
+    certtest::make_leaf(client, f.ca, "gw.example.com", {"gw.example.com"}, {}, {}, "clientAuth");
+    SecurityOptions opts;
+    opts.ca_bundle_path = f.bundle_path;
+    OpenSslCertificateVerifier v(opts);
+    CHECK(evaluate_peer_cert(opts, v, server.der, {}, "gw.example.com").accept);
+    Decision d = evaluate_peer_cert(opts, v, client.der, {}, "gw.example.com");
+    CHECK(!d.accept);
+    CHECK(d.reason.find("purpose") != std::string::npos);
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }
