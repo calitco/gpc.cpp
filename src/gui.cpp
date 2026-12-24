@@ -8,172 +8,177 @@
 #include <unistd.h>
 
 #include <cerrno>
-#include <chrono>
 #include <csignal>
 #include <cstring>
+
+#include "process_util.h"
 
 namespace gp::gui {
 
 namespace {
 
-long long now_ms() {
-    return std::chrono::duration_cast<std::chrono::milliseconds>(
-               std::chrono::steady_clock::now().time_since_epoch())
-        .count();
+int wait_blocking(pid_t pid) {
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    return status;
 }
 
-void drain(int fd, std::string& out, size_t cap) {
-    char buf[8192];
-    for (;;) {
-        ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n <= 0)
-            return;
-        size_t space = out.size() < cap ? cap - out.size() : 0;
-        if (static_cast<size_t>(n) <= space)
-            out.append(buf, static_cast<size_t>(n));
-        else
-            out.append(buf, space);
+// Start the GUI host with `url` on its stdin and `stdout_fd` as its stdout
+// (stderr is inherited: GUI logs are not secret material). Returns the pid, or
+// -1 when the program could not be run.
+pid_t spawn_with_url(const GuiConfig& cfg, const std::string& url, int stdout_fd) {
+    if (cfg.program.empty() || url.find('\n') != std::string::npos)
+        return -1;
+
+    int in_pipe[2] = {-1, -1};    // parent -> child stdin (carries the URL)
+    int exec_pipe[2] = {-1, -1};  // child signals exec failure
+    auto close_pipes = [&] {
+        for (int fd : {in_pipe[0], in_pipe[1], exec_pipe[0], exec_pipe[1]}) {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    };
+    if (pipe2(in_pipe, O_CLOEXEC) != 0 || pipe2(exec_pipe, O_CLOEXEC) != 0) {
+        close_pipes();
+        return -1;
     }
+    // argv is built before fork: no allocation in the child.
+    std::vector<const char*> argv{cfg.program.c_str()};
+    for (const auto& a : cfg.args)
+        argv.push_back(a.c_str());  // static args only, never the URL
+    argv.push_back(nullptr);
+
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close_pipes();
+        return -1;
+    }
+    if (pid == 0) {
+        dup2(in_pipe[0], STDIN_FILENO);  // dup2 clears close-on-exec
+        dup2(stdout_fd, STDOUT_FILENO);
+        execvp(cfg.program.c_str(), const_cast<char* const*>(argv.data()));
+        const char sig = 'E';
+        const ssize_t wn = write(exec_pipe[1], &sig, 1);
+        (void)wn;
+        _exit(127);
+    }
+
+    ::close(in_pipe[0]);
+    ::close(exec_pipe[1]);
+    // A child that exits without reading must not kill us with SIGPIPE.
+    const std::string payload = url + "\n";
+    proc::write_all_nosigpipe(in_pipe[1], payload.data(), payload.size());
+    ::close(in_pipe[1]);
+
+    // EOF means exec succeeded; a byte means it failed.
+    char sig = 0;
+    ssize_t n;
+    do {
+        n = ::read(exec_pipe[0], &sig, 1);
+    } while (n < 0 && errno == EINTR);
+    ::close(exec_pipe[0]);
+    if (n > 0) {
+        wait_blocking(pid);
+        return -1;
+    }
+    return pid;
 }
 
 }  // namespace
 
 GuiResult launch(const GuiConfig& cfg, const std::string& url) {
     GuiResult res;
-    if (cfg.program.empty() || cfg.timeout_ms <= 0 || url.find('\n') != std::string::npos) {
+    int out_pipe[2] = {-1, -1};  // child stdout -> parent (capped)
+    if (cfg.timeout_ms <= 0 || pipe2(out_pipe, O_CLOEXEC) != 0) {
         res.spawn_failed = true;
         return res;
     }
-
-    int in_pipe[2];    // parent -> child stdin (carries the URL)
-    int out_pipe[2];   // child stdout -> parent (capped)
-    int exec_pipe[2];  // child signals exec failure
-    if (pipe(in_pipe) != 0 || pipe(out_pipe) != 0 || pipe(exec_pipe) != 0) {
+    const pid_t pid = spawn_with_url(cfg, url, out_pipe[1]);
+    ::close(out_pipe[1]);
+    if (pid < 0) {
+        ::close(out_pipe[0]);
         res.spawn_failed = true;
-        for (int fd :
-             {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], exec_pipe[0], exec_pipe[1]}) {
-            if (fd >= 0)
-                ::close(fd);
-        }
         return res;
     }
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(exec_pipe[0], F_SETFL, O_NONBLOCK);
-    fcntl(exec_pipe[1], F_SETFD, FD_CLOEXEC);
 
-    pid_t pid = fork();
-    if (pid < 0) {
-        res.spawn_failed = true;
-        for (int fd :
-             {in_pipe[0], in_pipe[1], out_pipe[0], out_pipe[1], exec_pipe[0], exec_pipe[1]}) {
-            ::close(fd);
-        }
-        return res;
-    }
-
-    if (pid == 0) {
-        // Child: URL arrives on stdin. argv contains only the static program args.
-        dup2(in_pipe[0], STDIN_FILENO);
-        dup2(out_pipe[1], STDOUT_FILENO);
-        // stderr intentionally inherited (GUI logs are not secret material).
-        ::close(in_pipe[0]);
-        ::close(in_pipe[1]);
-        ::close(out_pipe[0]);
-        ::close(out_pipe[1]);
-        std::vector<const char*> argv;
-        argv.push_back(cfg.program.c_str());
-        for (const auto& a : cfg.args)
-            argv.push_back(a.c_str());
-        argv.push_back(nullptr);
-        execvp(cfg.program.c_str(), const_cast<char* const*>(argv.data()));
-        char sig = 'E';
-        ssize_t wn = write(exec_pipe[1], &sig, 1);
-        (void)wn;
-        _exit(127);
-    }
-
-    // Parent: deliver the URL on stdin, then close it (EOF).
-    ::close(in_pipe[0]);
-    ::close(out_pipe[1]);
-    ::close(exec_pipe[1]);
-    std::string payload = url + "\n";
-    size_t off = 0;
-    while (off < payload.size()) {
-        ssize_t n = ::write(in_pipe[1], payload.data() + off, payload.size() - off);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            break;
-        }
-        off += static_cast<size_t>(n);
-    }
-    ::close(in_pipe[1]);
-
-    const long long deadline = now_ms() + cfg.timeout_ms;
+    const long long deadline = proc::now_ms() + cfg.timeout_ms;
+    long long drain_until = 0;  // after exit: background children may hold the pipe
     bool out_eof = false;
     bool reaped = false;
     int status = 0;
 
-    while (!(reaped && out_eof)) {
-        if (now_ms() >= deadline) {
+    for (;;) {
+        if (!reaped) {
+            int st = 0;
+            const pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid) {
+                reaped = true;
+                status = st;
+                drain_until = proc::now_ms() + 200;
+            } else if (r < 0 && errno != EINTR) {
+                break;
+            }
+        }
+        if (reaped && (out_eof || proc::now_ms() >= drain_until))
+            break;
+        if (!reaped && proc::now_ms() >= deadline) {
             ::kill(pid, SIGKILL);
             res.timed_out = true;
             break;
         }
-        struct pollfd pfs[1] = {{out_pipe[0], POLLIN, 0}};
-        long long remaining = deadline - now_ms();
-        int pr = poll(pfs, 1, remaining > 1000 ? 1000 : static_cast<int>(remaining));
-        if (pr < 0) {
-            if (errno == EINTR)
-                continue;
+        // Once stdout is closed, poll on nothing (a short sleep) instead of
+        // spinning on the hung-up pipe.
+        struct pollfd pfd{out_pipe[0], POLLIN, 0};
+        if (poll(&pfd, out_eof ? 0 : 1, 10) < 0 && errno != EINTR)
             break;
-        }
-        if (pr > 0 && pfs[0].revents & (POLLIN | POLLHUP)) {
-            drain(out_pipe[0], res.stdout_text, cfg.max_stdout_bytes);
-            char probe;
-            ssize_t n = ::read(out_pipe[0], &probe, 1);
-            if (n == 0)
-                out_eof = true;
-            else if (n > 0 && res.stdout_text.size() < cfg.max_stdout_bytes) {
-                res.stdout_text.push_back(probe);
-            }
-        }
-        int st = 0;
-        pid_t r = waitpid(pid, &st, WNOHANG);
-        if (r == pid) {
-            reaped = true;
-            status = st;
-        } else if (r < 0 && errno != EINTR) {
-            break;
-        }
+        if (!out_eof && (pfd.revents & (POLLIN | POLLHUP | POLLERR)))
+            out_eof = proc::drain(out_pipe[0], res.stdout_text, cfg.max_stdout_bytes);
     }
-
     ::close(out_pipe[0]);
-    char sig = 0;
-    ssize_t sn = ::read(exec_pipe[0], &sig, 1);
-    ::close(exec_pipe[0]);
-    bool exec_failed = (sn > 0) && !res.timed_out;
+    if (!reaped)
+        status = wait_blocking(pid);
 
-    if (!reaped) {
-        int st = 0;
-        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
-        }
-        status = st;
-        reaped = true;
-    }
-
-    if (reaped && WIFEXITED(status)) {
+    if (WIFEXITED(status)) {
         res.exit_code = WEXITSTATUS(status);
-        res.completed = !res.timed_out && !exec_failed;
-        if (exec_failed)
-            res.spawn_failed = true;
-    } else if (reaped && WIFSIGNALED(status)) {
+        res.completed = !res.timed_out;
+    } else if (WIFSIGNALED(status)) {
         res.exit_code = 128 + WTERMSIG(status);
         res.completed = false;
     } else {
         res.spawn_failed = true;
     }
     return res;
+}
+
+std::unique_ptr<GuiProcess> GuiProcess::start(const GuiConfig& cfg, const std::string& url) {
+    const pid_t pid = spawn_with_url(cfg, url, STDERR_FILENO);
+    if (pid < 0)
+        return nullptr;
+    return std::unique_ptr<GuiProcess>(new GuiProcess(pid));
+}
+
+GuiProcess::~GuiProcess() {
+    stop();
+}
+
+void GuiProcess::stop(int grace_ms) {
+    if (pid_ < 0)
+        return;
+    int status = 0;
+    pid_t r = waitpid(pid_, &status, WNOHANG);
+    if (r == 0) {
+        ::kill(pid_, SIGTERM);
+        const long long until = proc::now_ms() + grace_ms;
+        while ((r = waitpid(pid_, &status, WNOHANG)) == 0 && proc::now_ms() < until)
+            poll(nullptr, 0, 10);
+        if (r == 0) {
+            ::kill(pid_, SIGKILL);
+            wait_blocking(pid_);
+        }
+    }
+    pid_ = -1;
 }
 
 }  // namespace gp::gui

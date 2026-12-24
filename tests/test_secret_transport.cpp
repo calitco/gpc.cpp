@@ -137,6 +137,13 @@ TEST(secret, overwrite_replaces_the_whole_file) {
     ::unlink(path.c_str());
 }
 
+TEST(secret, child_that_does_not_read_is_not_fatal) {
+    std::string err;
+    // Larger than a pipe buffer, so the write meets a closed pipe.
+    CHECK(!spawn_with_stdin_secrets("/bin/true", {}, {std::string(1 << 20, 's')}, &err));
+    CHECK(err.find("stdin") != std::string::npos);
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }
