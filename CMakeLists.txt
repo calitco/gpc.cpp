@@ -18,6 +18,7 @@ add_library(gpcore STATIC
   src/security_options.cpp
   src/random.cpp
   src/html_escape.cpp
+  src/html_form.cpp
   src/net_common.cpp
   src/trace.cpp
   src/cert_policy.cpp
@@ -34,6 +35,7 @@ add_library(gpcore STATIC
   src/aead.cpp
   src/ws.cpp
   src/service_daemon.cpp
+  src/gp_protocol.cpp
   src/gateway_client.cpp
   src/tunnel_client.cpp
   src/client_flow.cpp
@@ -50,6 +52,7 @@ set(GP_TESTS
   test_options
   test_random
   test_html_escape
+  test_html_form
   test_cert_policy
   test_auth_server
   test_callback_listener
@@ -64,6 +67,7 @@ set(GP_TESTS
   test_aead
   test_ws
   test_service_daemon
+  test_gp_protocol
   test_gateway_client
   test_tunnel_client
   test_client_flow
