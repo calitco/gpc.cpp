@@ -5,6 +5,7 @@
 //     cookie ingestion
 #include "gp/gateway_client.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstring>
 #include <utility>
@@ -216,32 +217,82 @@ std::vector<std::pair<std::string, std::string>> parse_tag_attrs(const std::stri
     return attrs;
 }
 
-// Quote-aware scan for the closing '>' of a tag starting at `start`.
+// Scan for the closing '>' of a tag starting at `start`. A quote opens a quoted
+// value only right after '=', as in HTML: a stray quote elsewhere is literal.
 size_t find_tag_end(const std::string& s, size_t start) {
     char quote = 0;
+    bool value_next = false;
     for (size_t i = start; i < s.size(); ++i) {
+        const char c = s[i];
         if (quote) {
-            if (s[i] == quote)
+            if (c == quote)
                 quote = 0;
-        } else if (s[i] == '"' || s[i] == '\'') {
-            quote = s[i];
-        } else if (s[i] == '>') {
+        } else if (c == '>') {
             return i;
+        } else if (value_next && (c == '"' || c == '\'')) {
+            quote = c;
+            value_next = false;
+        } else if (c == '=') {
+            value_next = true;
+        } else if (!std::isspace(static_cast<unsigned char>(c))) {
+            value_next = false;
         }
     }
     return std::string::npos;
 }
 
-// Case-insensitive find of "<name" where the next char is whitespace, '>', or
-// '/' (so <formaction does not match <form).
-size_t find_tag(const std::string& s, const std::string& name, size_t from) {
-    std::string needle = "<" + name;
-    size_t i = from;
-    while ((i = s.find(needle, i)) != std::string::npos) {
-        char c = (i + needle.size() < s.size()) ? s[i + needle.size()] : '\0';
-        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '>' || c == '/') {
-            return i;
+// A lowercased copy of `html`, same length, with comments and the contents of
+// <script> and <style> blanked, so that only real markup is matched. Attribute
+// values are read from the original at the same offsets.
+std::string markup_view(const std::string& html) {
+    const std::string lower = to_lower(html);
+    std::string view = lower;
+    auto blank = [&view](size_t from, size_t to) {
+        std::fill(view.begin() + static_cast<long>(from), view.begin() + static_cast<long>(to),
+                  ' ');
+    };
+    size_t i = 0;
+    while ((i = lower.find('<', i)) != std::string::npos) {
+        if (lower.compare(i, 4, "<!--") == 0) {
+            size_t end = lower.find("-->", i + 4);
+            end = (end == std::string::npos) ? lower.size() : end + 3;
+            blank(i, end);
+            i = end;
+            continue;
         }
+        const char next = (i + 1 < lower.size()) ? lower[i + 1] : '\0';
+        if (!std::isalpha(static_cast<unsigned char>(next)) && next != '/') {
+            ++i;
+            continue;
+        }
+        // Skip the whole tag, so "<!--" inside an attribute is not a comment.
+        const size_t end = find_tag_end(lower, i + 1);
+        if (end == std::string::npos)
+            break;
+        for (const char* raw : {"script", "style"}) {
+            const size_t n = std::strlen(raw);
+            if (lower.compare(i + 1, n, raw) == 0 &&
+                !std::isalnum(static_cast<unsigned char>(lower[i + 1 + n]))) {
+                size_t close = lower.find(std::string("</") + raw, end + 1);
+                if (close == std::string::npos)
+                    close = lower.size();
+                blank(end + 1, close);
+            }
+        }
+        i = end + 1;
+    }
+    return view;
+}
+
+// Find "<name" (name in lowercase, `view` from markup_view) followed by
+// whitespace, '>' or '/', so <formaction does not match <form.
+size_t find_tag(const std::string& view, const std::string& name, size_t from) {
+    const std::string needle = "<" + name;
+    size_t i = from;
+    while ((i = view.find(needle, i)) != std::string::npos) {
+        const char c = (i + needle.size() < view.size()) ? view[i + needle.size()] : '\0';
+        if (std::isspace(static_cast<unsigned char>(c)) || c == '>' || c == '/')
+            return i;
         i += needle.size();
     }
     return std::string::npos;
@@ -268,15 +319,16 @@ bool parse_html_form(const std::string& html, size_t max_bytes, HtmlForm* out, s
     if (html.find('\0') != std::string::npos)
         return fail("NUL byte in form document");
 
-    size_t fstart = find_tag(html, "form", 0);
+    const std::string view = markup_view(html);
+    size_t fstart = find_tag(view, "form", 0);
     if (fstart == std::string::npos)
         return fail("no <form> element found");
-    size_t fend = find_tag_end(html, fstart + 4);
+    size_t fend = find_tag_end(html, fstart + 5);
     if (fend == std::string::npos)
         return fail("unterminated <form> tag");
 
     bool attrs_ok = true;
-    auto attrs = parse_tag_attrs(html.substr(fstart + 4, fend - fstart - 4), &attrs_ok);
+    auto attrs = parse_tag_attrs(html.substr(fstart + 5, fend - fstart - 5), &attrs_ok);
     if (!attrs_ok)
         return fail("malformed attribute in <form> tag");
 
@@ -310,21 +362,24 @@ bool parse_html_form(const std::string& html, size_t max_bytes, HtmlForm* out, s
     form.method_post = true;
 
     // Hidden inputs between the opening tag and </form> (or end of document).
-    size_t range_start = fend + 1;
+    const size_t range_start = fend + 1;
     size_t range_end = html.size();
-    for (size_t i = find_tag(html, "/form", range_start); i != std::string::npos && i < range_end;
-         i = find_tag(html, "/form", i + 5)) {
-        if (i + 6 < html.size() && html[i + 6] == '>')
+    for (size_t i = view.find("</form", range_start); i != std::string::npos;
+         i = view.find("</form", i + 6)) {
+        const size_t after = view.find_first_not_of(" \t\r\n", i + 6);
+        if (after != std::string::npos && view[after] == '>') {
             range_end = i;
+            break;
+        }
     }
 
     size_t pos = range_start;
-    while ((pos = find_tag(html, "input", pos)) != std::string::npos && pos < range_end) {
-        size_t iend = find_tag_end(html, pos + 5);
+    while ((pos = find_tag(view, "input", pos)) != std::string::npos && pos < range_end) {
+        size_t iend = find_tag_end(html, pos + 6);
         if (iend == std::string::npos)
             return fail("unterminated <input> tag");
         bool iok = true;
-        auto iattrs = parse_tag_attrs(html.substr(pos + 5, iend - pos - 5), &iok);
+        auto iattrs = parse_tag_attrs(html.substr(pos + 6, iend - pos - 6), &iok);
         if (!iok)
             return fail("malformed attribute in <input> tag");
         pos = iend + 1;
