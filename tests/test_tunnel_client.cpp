@@ -41,6 +41,8 @@ class FakeTransport : public TunnelTransport {
     bool fail_connect = false;
     int connect_calls = 0;
     int disconnect_calls = 0;
+    // Optional counter that outlives the transport, for destructor checks.
+    int* disconnect_counter = nullptr;
     std::string last_cookie_header;
     std::string last_endpoint;
 
@@ -64,6 +66,8 @@ class FakeTransport : public TunnelTransport {
     }
     void disconnect() override {
         ++disconnect_calls;
+        if (disconnect_counter)
+            ++*disconnect_counter;
         connected_ = false;
     }
     bool connected() const override { return connected_; }
@@ -383,20 +387,31 @@ TEST(tunnel, client_double_connect_refused) {
 
 TEST(tunnel, client_disconnect_idempotent_and_raii) {
     TunnelFixture f;
-    auto t = std::make_unique<FakeTransport>();
-    FakeTransport* raw = t.get();
-    t->present.leaf_der = f.good_leaf.der;
-    t->present.host_or_ip = "gw.test";
+    TunnelConfig cfg{"https://gw.test/tunnel/start", "ipsec"};
+    // The client owns (and destroys) the transport, so count outside it.
+    int disconnects = 0;
+    auto make_transport = [&] {
+        auto t = std::make_unique<FakeTransport>();
+        t->present.leaf_der = f.good_leaf.der;
+        t->present.host_or_ip = "gw.test";
+        t->disconnect_counter = &disconnects;
+        return t;
+    };
     {
-        TunnelClient client(f.opts_with_bundle(), std::move(t));
-        TunnelConfig cfg{"https://gw.test/tunnel/start", "ipsec"};
+        TunnelClient client(f.opts_with_bundle(), make_transport());
         CHECK(client.connect(cfg, ""));
         client.disconnect();
         client.disconnect();  // second call is a no-op
-        CHECK_EQ(raw->disconnect_calls, 1);
+        CHECK_EQ(disconnects, 1);
     }
     // Destructor of the (already disconnected) client must not double-disconnect.
-    CHECK_EQ(raw->disconnect_calls, 1);
+    CHECK_EQ(disconnects, 1);
+    {
+        TunnelClient client(f.opts_with_bundle(), make_transport());
+        CHECK(client.connect(cfg, ""));
+    }
+    // Destructor of a still-connected client disconnects.
+    CHECK_EQ(disconnects, 2);
 }
 
 TEST(tunnel, client_malformed_metadata_surfaces_error_not_fatal) {
