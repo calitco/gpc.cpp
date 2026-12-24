@@ -32,8 +32,8 @@ void set_sink(Sink sink);
 // True when a sink is installed.
 bool enabled();
 
-// A URL or path without its query and fragment: session secrets (IKEY=...,
-// key=...) travel there and must not reach traces or error messages.
+// A URL or path without its query and fragment: tokens (authcookie=...,
+// SAMLRequest=...) travel there and must not reach traces or error messages.
 inline std::string redact_url(const std::string& url) {
     return url.substr(0, url.find_first_of("?#"));
 }

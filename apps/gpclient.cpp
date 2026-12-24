@@ -1,23 +1,32 @@
 // gpclient — GlobalProtect end-to-end client (Wave H).
 //
-// Flow: posture -> prelogin -> login (direct credentials or browser/IdP auth)
-// -> portal connect -> tunnel endpoint. The session-extension loop keeps the
-// portal session alive until Ctrl-C.
+// Flow: posture -> prelogin -> sign in (password, or SAML in the browser) ->
+// [portal: gateway list, then gateway login] -> tunnel configuration. The
+// session is checked periodically until Ctrl-C, then logged out.
 //
 // Secrets: the password is read from stdin (--password-on-stdin) or a 0600
-// file (--credentials-file), NEVER argv (H-3). In browser-auth mode no
-// credentials are needed at all.
+// file (--credentials-file), NEVER argv (H-3). A browser sign-in needs no
+// password: its result arrives as a "globalprotectcallback:" link, pasted here
+// or POSTed to the callback listener. Terminal echo is off whenever a secret is
+// typed or pasted.
 //
 // Tunnel backend: this build does not compile in libopenconnect, so without
 // --no-tunnel the client refuses to start (before sending any credential).
 // With --no-tunnel it authenticates, obtains the tunnel endpoint and keeps the
-// session alive. A build with a TunnelTransport backend injects it via
+// session. A build with a TunnelTransport backend injects it via
 // ClientFlow::run_*().
+#include <poll.h>
+#include <termios.h>
+#include <unistd.h>
+
+#include <cerrno>
 #include <chrono>
 #include <csignal>
+#include <cstdio>
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -32,7 +41,8 @@ void on_signal(int) {
 }
 
 // The first Ctrl-C or SIGTERM cancels cleanly. SA_RESETHAND restores the
-// default action, so a second one kills the process.
+// default action, so a second one kills the process. Without SA_RESTART, so
+// that a pending read returns.
 void install_signal_handlers() {
     struct sigaction sa{};
     sa.sa_handler = on_signal;
@@ -42,20 +52,121 @@ void install_signal_handlers() {
     sigaction(SIGTERM, &sa, nullptr);
 }
 
+// Terminal echo off while in scope, so that secrets do not show on screen. With
+// `whole_lines` off, input also arrives unbuffered: the terminal's line buffer
+// would cut a long pasted link. Does nothing when stdin is not a terminal.
+class QuietTerminal {
+   public:
+    explicit QuietTerminal(bool whole_lines = true) {
+        if (::tcgetattr(STDIN_FILENO, &saved_) != 0)
+            return;
+        termios quiet = saved_;
+        quiet.c_lflag &= ~static_cast<tcflag_t>(ECHO);
+        if (!whole_lines) {
+            quiet.c_lflag &= ~static_cast<tcflag_t>(ICANON);
+            quiet.c_cc[VMIN] = 1;
+            quiet.c_cc[VTIME] = 0;
+        }
+        active_ = ::tcsetattr(STDIN_FILENO, TCSANOW, &quiet) == 0;
+    }
+    ~QuietTerminal() {
+        if (active_)
+            ::tcsetattr(STDIN_FILENO, TCSANOW, &saved_);
+    }
+    QuietTerminal(const QuietTerminal&) = delete;
+    QuietTerminal& operator=(const QuietTerminal&) = delete;
+    bool active() const { return active_; }
+
+   private:
+    termios saved_{};
+    bool active_ = false;
+};
+
+// Collects a pasted sign-in link from stdin without blocking.
+class LinkReader {
+   public:
+    std::optional<std::string> poll() {
+        // Reading the terminal from the background would stop the process.
+        if (::isatty(STDIN_FILENO) && ::tcgetpgrp(STDIN_FILENO) != ::getpgrp())
+            return std::nullopt;
+        while (!closed_) {
+            pollfd p{STDIN_FILENO, POLLIN, 0};
+            if (::poll(&p, 1, 0) <= 0)
+                break;
+            char c = 0;
+            const ssize_t n = ::read(STDIN_FILENO, &c, 1);
+            if (n < 0 && errno == EINTR)
+                break;
+            closed_ = n <= 0;  // end of input ends the last line, too
+            if (closed_ || c == '\n' || c == '\r') {
+                if (auto link = take_line())
+                    return link;
+            } else if (c == 0x7f || c == '\b') {
+                if (!line_.empty())
+                    line_.pop_back();
+            } else if (line_.size() < kMaxLine) {
+                line_ += c;
+            }
+        }
+        return std::nullopt;
+    }
+
+   private:
+    static constexpr std::size_t kMaxLine = 1 << 20;
+
+    std::optional<std::string> take_line() {
+        std::string line;
+        line.swap(line_);
+        const std::size_t start = line.find_first_not_of(" \t");
+        if (start == std::string::npos)
+            return std::nullopt;
+        line.erase(0, start);
+        if (line.rfind("globalprotectcallback:", 0) == 0)
+            return line;
+        std::cerr << "gpclient: that is not a globalprotectcallback: link\n";
+        return std::nullopt;
+    }
+
+    std::string line_;
+    bool closed_ = false;
+};
+
+std::optional<std::string> ask_second_factor(const std::string& prompt) {
+    std::cerr << "[auth] " << (prompt.empty() ? "second factor" : prompt) << ": " << std::flush;
+    QuietTerminal quiet;
+    std::string answer;
+    const bool got = static_cast<bool>(std::getline(std::cin, answer));
+    if (quiet.active())
+        std::cerr << "\n";
+    if (!got)
+        return std::nullopt;
+    while (!answer.empty() && answer.back() == '\r')
+        answer.pop_back();
+    return answer;
+}
+
 void print_usage() {
     std::cout
-        << "usage: gpclient --gateway <host> [options]\n"
+        << "usage: gpclient (--portal <host> | --gateway <host>) [options]\n"
+           "\n"
+           "server (one of):\n"
+           "  --portal <host>                     sign in to a portal, then to one of its "
+           "gateways\n"
+           "  --gateway <host>                    sign in to a gateway directly\n"
            "\n"
            "auth mode (pick one):\n"
            "  --user <name> --password-on-stdin   direct credentials; password = one line on "
            "stdin\n"
            "  --credentials-file <path>           direct credentials from a 0600 file "
            "(username\\npassword\\n)\n"
-           "  --browser-auth                      IdP/browser flow via the local callback "
-           "listener\n"
+           "  --browser-auth                      SAML sign-in in your browser; paste the\n"
+           "                                       globalprotectcallback: link it ends with\n"
+           "A second factor, if the server asks for one, is read from stdin.\n"
            "\n"
            "options:\n"
-           "  --base-url <url>                    gateway origin (default https://<host>)\n"
+           "  --portal-gateway <name|address>     which of the portal's gateways (default: its "
+           "best)\n"
+           "  --base-url <url>                    server origin (default https://<host>)\n"
            "  --cookie-dir <dir>                  session cookie store (default\n"
            "                                       $XDG_RUNTIME_DIR/gpclient/cookies)\n"
            "  --tunnel-proto <ipsec|dtls>         tunnel protocol (default ipsec)\n"
@@ -65,20 +176,17 @@ void print_usage() {
            "  --posture-program <path>            posture check binary (fail closed on non-zero "
            "exit)\n"
            "  --posture-timeout-ms <n>            posture deadline (default 30000)\n"
-           "  --extend-interval-s <n>             session renewal interval (default 300, min 1)\n"
-           "  --callback-return-path <path>       where the IdP payload is POSTed (default "
-           "/sslvpn-login)\n"
-           "  --callback-field <name>             form field for the IdP payload (default "
-           "SAMLResponse)\n"
+           "  --check-interval-s <n>              how often the session is checked (default 300)\n"
            "  --verbose / -v                      trace the process to stderr (metadata only:\n"
            "                                       stages, URL paths, HTTP statuses; never "
            "credentials)\n"
-
            "\n"
            "security switches (shared):\n"
-           "  --pin-cert <sha256>                 pin the gateway leaf certificate\n"
+           "  --pin-cert <sha256>                 pin the server leaf certificate (portal and "
+           "gateway)\n"
            "  --ca-bundle <path>                  CA bundle override (PEM)\n"
            "  --check-crl / --crl-bundle <path>   require valid CRLs (strictening)\n"
+           "  --allow-redirect-host <host>        limit the SAML sign-in URL to these hosts\n"
            "  --ignore-tls-errors                 LENIENT: disable TLS validation (audited in "
            "logs)\n"
            "  --allow-remote-callback             LENIENT: allow non-loopback callback bind\n"
@@ -94,18 +202,26 @@ gp::client::ClientFlow::TransportFactory no_backend() {
     return [] { return std::unique_ptr<gp::tunnel::TunnelTransport>(nullptr); };
 }
 
+int report_failure(gp::client::ClientFlow& flow, const std::string& err) {
+    std::cerr << "gpclient: " << err << "\n";
+    flow.stop();
+    return g_stop ? 130 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     // Flush every write: the auth URL must show even when stdout is a pipe.
     std::cout << std::unitbuf;
+    // No read-ahead: stdin is also read directly while waiting for a link.
+    std::setvbuf(stdin, nullptr, _IONBF, 0);
     if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         print_usage();
         return 0;
     }
 
     // --verbose installs the process-wide trace sink. Lines are metadata only
-    // (M-3); a mutex keeps lines atomic across the flow/extension threads.
+    // (M-3); a mutex keeps lines atomic across the flow/check threads.
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--verbose" || a == "-v") {
@@ -129,42 +245,74 @@ int main(int argc, char** argv) {
     for (const auto& note : cfg.security.describe_policy())
         std::cout << "[policy] " << note << "\n";
 
+    LinkReader links;
+    // Set while a pasted link is awaited. Released before anything else reads
+    // the terminal: settings are restored in the reverse order of changing them.
+    std::unique_ptr<QuietTerminal> quiet_paste;
     cfg.interrupted = [] { return g_stop != 0; };
+    cfg.ask = [&quiet_paste](const std::string& prompt) {
+        quiet_paste.reset();
+        return ask_second_factor(prompt);
+    };
+    cfg.poll_sign_in_link = [&links, &quiet_paste] {
+        auto link = links.poll();
+        if (link)
+            quiet_paste.reset();
+        return link;
+    };
     auto flow = gp::client::ClientFlow::create(cfg, &err);
     if (!flow) {
         std::cerr << "gpclient: " << err << "\n";
         return 1;
     }
 
-    // Signal handlers go in after the password has been read, so that Ctrl-C
-    // at that prompt still just ends the program.
+    // Installed before the password is read, so that Ctrl-C at that prompt
+    // still restores the terminal.
+    install_signal_handlers();
     bool ok;
     if (cfg.browser_auth) {
-        install_signal_handlers();
-        std::cout << "[auth] browser mode — waiting for the one-shot callback...\n";
+        std::cout << "[auth] browser mode — waiting for the sign-in result...\n";
         ok = flow->run_browser_auth(
             no_backend(),
-            [](const std::string& auth_page_url, const std::string& callback_url) {
-                std::cout << "[auth] open in your browser: " << auth_page_url << "\n"
-                          << "[auth] (the callback listener expects the GP plugin at "
-                          << callback_url << ")\n";
+            [&quiet_paste](const gp::client::ClientFlow::SignInPage& page) {
+                std::cout << "[auth] open in your browser: " << page.auth_page_url << "\n"
+                          << "[auth] then paste the globalprotectcallback: link here (input is "
+                             "hidden),\n"
+                          << "[auth] or POST it to " << page.callback_url << "\n";
+                if (!page.default_browser) {
+                    std::cout << "[auth] note: the server does not offer default-browser sign-in, "
+                                 "so the browser may not end in such a link\n";
+                }
+                quiet_paste.reset();  // a second sign-in: restore before changing again
+                quiet_paste = std::make_unique<QuietTerminal>(false);
             },
             &err);
+        quiet_paste.reset();
     } else {
         gp::client::Credentials creds;
-        if (!gp::client::read_direct_credentials(cfg, &creds, &err)) {
-            std::cerr << "gpclient: " << err << "\n";
-            return 1;
+        bool have_credentials;
+        {
+            std::unique_ptr<QuietTerminal> quiet;
+            if (cfg.password_on_stdin) {
+                if (::isatty(STDIN_FILENO))
+                    std::cerr << "Password: " << std::flush;
+                quiet = std::make_unique<QuietTerminal>();
+            }
+            have_credentials = gp::client::read_direct_credentials(cfg, &creds, &err);
+            if (quiet && quiet->active())
+                std::cerr << "\n";
         }
-        install_signal_handlers();
+        if (!have_credentials)
+            return report_failure(*flow, g_stop ? "interrupted" : err);
         ok = flow->run_direct(creds, no_backend(), &err);
     }
-    if (!ok) {
-        std::cerr << "gpclient: " << err << "\n";
-        flow->stop();
-        return g_stop ? 130 : 1;
-    }
+    if (!ok)
+        return report_failure(*flow, err);
 
+    const auto& settings = flow->tunnel_settings();
+    std::cout << "[session] gateway: " << flow->gateway_name() << ", address: "
+              << (settings.ip_address.empty() ? settings.ip_address_v6 : settings.ip_address)
+              << "\n";
     std::cout << "[tunnel] endpoint: " << flow->tunnel_endpoint() << "\n";
     if (const auto* m = flow->metadata()) {
         if (m->present) {
@@ -177,12 +325,18 @@ int main(int argc, char** argv) {
     std::cout << "[gpclient] session active — press Ctrl-C to disconnect\n";
 
     int failures_shown = 0;
+    bool hip_shown = false;
     while (!g_stop && !flow->session_expired()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
-        const int failures = flow->renewal_failures();
+        const int failures = flow->check_failures();
         if (failures != failures_shown && !flow->session_expired()) {
             failures_shown = failures;
-            std::cerr << "gpclient: session renewal failed: " << flow->last_renewal_error() << "\n";
+            std::cerr << "gpclient: " << flow->last_check_error() << "\n";
+        }
+        if (!hip_shown && flow->hip_report_needed()) {
+            hip_shown = true;
+            std::cerr << "gpclient: the gateway asks for a HIP report, which this client does not "
+                         "send; it may restrict access\n";
         }
     }
     if (flow->session_expired()) {
@@ -191,8 +345,7 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    std::cout << "\n[gpclient] shutting down (" << flow->session_extensions()
-              << " session renewals)\n";
+    std::cout << "\n[gpclient] shutting down (" << flow->session_checks() << " session checks)\n";
     flow->stop();
     return 0;
 }

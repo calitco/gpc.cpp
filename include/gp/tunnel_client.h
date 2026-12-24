@@ -45,8 +45,8 @@ namespace gp::tunnel {
 
 struct TunnelConfig {
     // The endpoint obtained from GatewayClient::tunnel_endpoint(), e.g.
-    // "https://gw.example.com/tunnel/start?proto=ipsec&key=...". https is
-    // required; http://127.0.0.1 is accepted for loopback test servers only.
+    // "https://gw.example.com/ssl-tunnel-connect.sslvpn". https is required;
+    // http://127.0.0.1 is accepted for loopback test servers only.
     std::string endpoint_url;
     // Tunnel protocol: "ipsec" or "dtls".
     std::string proto = "ipsec";
@@ -114,10 +114,11 @@ class TunnelTransport {
     using CertCallback = std::function<bool(const PresentedCert&)>;
 
     virtual ~TunnelTransport() = default;
-    // Establish the tunnel to cfg.endpoint_url, sending `cookie_header` as the
-    // session Cookie header. Returns false (with *err) on any failure,
+    // Establish the tunnel to cfg.endpoint_url. `session_cookie` is the
+    // GlobalProtect cookie ("authcookie=...&portal=...&user=...", as
+    // libopenconnect accepts it). Returns false (with *err) on any failure,
     // including a rejected certificate.
-    virtual bool connect(const TunnelConfig& cfg, const std::string& cookie_header,
+    virtual bool connect(const TunnelConfig& cfg, const std::string& session_cookie,
                          CertCallback on_cert, std::string* err = nullptr) = 0;
     virtual void disconnect() = 0;
     virtual bool connected() const = 0;
@@ -138,7 +139,7 @@ class TunnelClient {
     TunnelClient(const TunnelClient&) = delete;
     TunnelClient& operator=(const TunnelClient&) = delete;
 
-    bool connect(const TunnelConfig& cfg, const std::string& cookie_header,
+    bool connect(const TunnelConfig& cfg, const std::string& session_cookie,
                  std::string* err = nullptr);
     void disconnect();  // idempotent
     bool connected() const { return connected_; }

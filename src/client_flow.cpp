@@ -15,6 +15,8 @@
 #include <sstream>
 
 #include "gp/gui.h"
+#include "gp/html_escape.h"
+#include "gp/html_form.h"
 #include "gp/secret_transport.h"
 #include "gp/trace.h"
 
@@ -37,41 +39,8 @@ std::string trim(const std::string& s) {
     return s.substr(b, e - b + 1);
 }
 
-// "scheme://host[:port][/path]" -> host without port. "" when malformed.
-std::string url_host(const std::string& url) {
-    auto scheme_end = url.find("://");
-    if (scheme_end == std::string::npos)
-        return "";
-    size_t start = scheme_end + 3;
-    size_t end = url.find_first_of("/?#", start);
-    std::string host =
-        (end == std::string::npos) ? url.substr(start) : url.substr(start, end - start);
-    auto port_at = host.rfind(':');
-    if (port_at != std::string::npos && host.find(':', port_at + 1) == std::string::npos)
-        host.resize(port_at);
-    return host;
-}
-
-std::string url_path_of(const std::string& url) {
-    auto scheme_end = url.find("://");
-    size_t start = (scheme_end == std::string::npos) ? 0 : scheme_end + 3;
-    auto slash = url.find('/', start);
-    return (slash == std::string::npos) ? "/" : url.substr(slash);
-}
-
-// Build the Cookie header for a tunnel endpoint from the gateway cookie jar.
-std::string cookie_header_for(const cookies::Store& store, const std::string& endpoint_url) {
-    std::string host = url_host(endpoint_url);
-    bool https = endpoint_url.rfind("https://", 0) == 0;
-    auto cs = store.for_request(host, https, url_path_of(endpoint_url));
-    std::string header;
-    for (size_t i = 0; i < cs.size(); ++i) {
-        if (i)
-            header += "; ";
-        header += cs[i].name + "=" + cs[i].value;
-    }
-    return header;
-}
+// How many second-factor prompts one login may raise.
+constexpr int kMaxChallenges = 5;
 
 }  // namespace
 
@@ -183,21 +152,28 @@ bool read_direct_credentials(const ClientConfig& cfg, Credentials* out, std::str
 
 struct ClientFlow::Impl {
     ClientConfig cfg;
-    std::unique_ptr<gateway::GatewayClient> gw;
+    std::unique_ptr<gateway::GatewayClient> gw;  // the server currently talked to
     std::unique_ptr<tunnel::TunnelClient> tunnel;
     std::unique_ptr<auth::AuthServer> auth_server;
     std::unique_ptr<auth::CallbackListener> callback;
 
-    // Session-extension loop.
-    std::thread ext_thread;
-    std::atomic<bool> ext_stop{false};
-    std::mutex ext_mu;
-    std::condition_variable ext_cv;
-    std::atomic<int> extensions{0};
-    std::atomic<int> renewal_failures{0};
+    // What the last run obtained; outlives the logout.
+    std::string gateway_name;
+    std::string app_version;  // as reported by the portal
+    std::string endpoint;
+    protocol::TunnelSettings settings;
+
+    // Session check loop.
+    std::thread check_thread;
+    std::atomic<bool> check_stop{false};
+    std::mutex check_mu;
+    std::condition_variable check_cv;
+    std::atomic<int> checks{0};
+    std::atomic<int> failures{0};
     std::atomic<bool> expired{false};
+    std::atomic<bool> hip_needed{false};
     std::mutex error_mu;
-    std::string renewal_error;
+    std::string check_error;
 };
 
 ClientFlow::ClientFlow(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -247,15 +223,16 @@ bool ClientFlow::run_posture(std::string* err) {
 // Everything that must hold before any credential or session traffic.
 bool ClientFlow::prepare(const TransportFactory& factory,
                          std::unique_ptr<tunnel::TunnelTransport>* transport, std::string* err) {
-    if (impl_->ext_thread.joinable() && !impl_->expired.load()) {
+    auto& im = *impl_;
+    if (im.check_thread.joinable() && !im.expired.load()) {
         if (err)
             *err = "a session is already active; call stop() first";
         return false;
     }
     stop();  // tidy up after an earlier or expired session
-    impl_->tunnel.reset();
+    im.tunnel.reset();
     // Without a backend the tunnel cannot come up, so do not authenticate.
-    if (impl_->cfg.want_tunnel) {
+    if (im.cfg.want_tunnel) {
         *transport = factory ? factory() : nullptr;
         if (!*transport) {
             if (err)
@@ -265,7 +242,22 @@ bool ClientFlow::prepare(const TransportFactory& factory,
             return false;
         }
     }
-    return run_posture(err);
+    if (!run_posture(err))
+        return false;
+    // Each run starts over with the configured server.
+    im.gw = gateway::GatewayClient::create(im.cfg.security, im.cfg.gateway, im.cfg.cookie_dir, err);
+    if (!im.gw)
+        return false;
+    im.gw->forget_cookies();  // HTTP cookies last one run, as in the official client
+    im.gateway_name = im.cfg.gateway.gateway_host;
+    im.app_version.clear();
+    im.endpoint.clear();
+    im.settings = {};
+    im.checks.store(0);
+    im.failures.store(0);
+    im.expired.store(false);
+    im.hip_needed.store(false);
+    return true;
 }
 
 bool ClientFlow::interrupted(std::string* err) const {
@@ -282,199 +274,399 @@ bool ClientFlow::run_direct(const Credentials& creds, TransportFactory transport
     if (!prepare(transport, &backend, err) || interrupted(err))
         return false;
     GP_TRACE("flow: direct auth for user '", creds.username, "'");
-
-    std::string step_err;
-    GP_TRACE("flow: prelogin");
-    if (!impl_->gw->prelogin(&step_err)) {
-        if (err)
-            *err = "prelogin: " + step_err;
+    if (!password_sign_in(creds, err))
         return false;
-    }
-    if (interrupted(err))
-        return false;
-    GP_TRACE("flow: login");
-    if (!impl_->gw->login(creds.username, creds.password, &step_err)) {
-        // step_err never contains credentials (guaranteed by GatewayClient).
-        if (err)
-            *err = "login: " + step_err;
-        return false;
-    }
-    return finish_connect_and_tunnel(std::move(backend), err);
+    return finish(std::move(backend), err);
 }
 
-bool ClientFlow::run_browser_auth(TransportFactory transport, const ServersReadyHook& on_ready,
+bool ClientFlow::run_browser_auth(TransportFactory transport, const SignInHook& on_sign_in,
                                   std::string* err) {
     std::unique_ptr<tunnel::TunnelTransport> backend;
     if (!prepare(transport, &backend, err) || interrupted(err))
         return false;
+    GP_TRACE("flow: browser auth");
+    if (!browser_sign_in(on_sign_in, err))
+        return false;
+    return finish(std::move(backend), err);
+}
+
+gateway::LoginStatus ClientFlow::answer_challenges(gateway::Credential cred,
+                                                   const LoginRequest& request, bool* challenged,
+                                                   std::string* err) {
+    using gateway::LoginStatus;
+    auto give_up = [err](const std::string& msg) {
+        if (err)
+            *err = msg;
+        return LoginStatus::Failed;
+    };
+    for (int asked = 0;; ++asked) {
+        if (interrupted(err))
+            return LoginStatus::Failed;
+        gateway::Challenge challenge;
+        std::string step_err;
+        const LoginStatus status = request(cred, &challenge, &step_err);
+        if (status != LoginStatus::Challenge) {
+            // step_err never contains credentials (guaranteed by GatewayClient).
+            if (status != LoginStatus::Accepted && err)
+                *err = step_err;
+            return status;
+        }
+        if (challenged)
+            *challenged = true;
+        if (asked >= kMaxChallenges)
+            return give_up("too many second-factor prompts");
+        if (!impl_->cfg.ask) {
+            return give_up("the server asks for a second factor (\"" + challenge.prompt +
+                           "\") and there is no way to ask you for it");
+        }
+        const std::optional<std::string> answer = impl_->cfg.ask(challenge.prompt);
+        if (interrupted(err))
+            return LoginStatus::Failed;
+        if (!answer || answer->empty())
+            return give_up("no answer to the second-factor prompt");
+        cred.secret_field = "passwd";
+        cred.secret = *answer;
+        cred.input_str = challenge.input_str;
+    }
+}
+
+// Carry on with one of the gateways the portal lists.
+bool ClientFlow::use_gateway(const protocol::PortalConfig& portal, const std::string& region,
+                             std::string* err) {
+    auto& im = *impl_;
+    const protocol::GatewayEntry* entry =
+        protocol::choose_gateway(portal, region, im.cfg.portal_gateway);
+    if (!entry) {
+        std::string names;
+        for (const auto& g : portal.gateways) {
+            names += (names.empty() ? "" : ", ") + g.address;
+            if (!g.name.empty())
+                names += " (" + protocol::sanitize_message(g.name, {}) + ")";
+        }
+        if (err)
+            *err = "the portal has no gateway '" + im.cfg.portal_gateway + "'; it lists: " + names;
+        return false;
+    }
+    gateway::GatewayConfig config = im.cfg.gateway;
+    config.gateway_host = entry->address;
+    // The portal's scheme: https, or http for a loopback test portal.
+    config.base_url = config.base_url.substr(0, config.base_url.find("://") + 3) + entry->address;
+    std::string step_err;
+    auto next =
+        gateway::GatewayClient::create(im.cfg.security, config, im.cfg.cookie_dir, &step_err);
+    if (!next) {
+        if (err)
+            *err = "gateway " + entry->address + ": " + step_err;
+        return false;
+    }
+    GP_TRACE("flow: using gateway ", entry->address);
+    im.gateway_name = entry->address;
+    im.app_version = portal.app_version;
+    im.gw = std::move(next);
+    return true;
+}
+
+bool ClientFlow::password_sign_in(const Credentials& creds, std::string* err) {
+    using gateway::LoginStatus;
+    auto& im = *impl_;
+    auto fail = [err](const std::string& msg) {
+        if (err)
+            *err = msg;
+        return false;
+    };
+    const auto which =
+        im.cfg.use_portal ? protocol::Interface::Portal : protocol::Interface::Gateway;
+    const std::string server = protocol::interface_name(which);
 
     std::string step_err;
-    if (!impl_->gw->prelogin(&step_err)) {
+    protocol::Prelogin prelogin;
+    GP_TRACE("flow: prelogin");
+    if (!im.gw->prelogin(which, false, &prelogin, &step_err))
+        return fail("prelogin: " + step_err);
+    if (prelogin.saml())
+        return fail("the " + server + " signs in through SAML; use --browser-auth");
+
+    gateway::Credential cred;
+    cred.username = creds.username;
+    cred.secret = creds.password;
+    GP_TRACE("flow: login");
+    const LoginRequest gateway_login = [&im](const gateway::Credential& c, gateway::Challenge* ch,
+                                             std::string* e) { return im.gw->login(c, ch, e); };
+
+    if (im.cfg.use_portal) {
+        protocol::PortalConfig portal;
+        bool challenged = false;
+        const LoginRequest portal_login = [&im, &portal](const gateway::Credential& c,
+                                                         gateway::Challenge* ch, std::string* e) {
+            return im.gw->portal_config(c, &portal, ch, e);
+        };
+        if (answer_challenges(cred, portal_login, &challenged, err) != LoginStatus::Accepted ||
+            !use_gateway(portal, prelogin.region, err))
+            return false;
+        cred.portal_userauthcookie = portal.userauthcookie;
+        cred.portal_prelogonuserauthcookie = portal.prelogon_userauthcookie;
+        // The portal's cookies, or a password it took without a second factor,
+        // go straight to the gateway. A one-time code cannot be used twice, so
+        // otherwise the gateway is asked how to sign in.
+        if (challenged && portal.userauthcookie.empty() && portal.prelogon_userauthcookie.empty()) {
+            if (!im.gw->prelogin(protocol::Interface::Gateway, false, &prelogin, &step_err))
+                return fail("prelogin: " + step_err);
+            if (prelogin.saml())
+                return fail("the gateway signs in through SAML; use --browser-auth");
+        }
+    }
+    return answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+}
+
+bool ClientFlow::browser_sign_in(const SignInHook& on_sign_in, std::string* err) {
+    using gateway::LoginStatus;
+    auto& im = *impl_;
+    auto fail = [err](const std::string& msg) {
         if (err)
-            *err = "prelogin: " + step_err;
+            *err = msg;
         return false;
+    };
+    // prelogin, the browser, and the credential it yields.
+    auto sign_in_at = [&](protocol::Interface which, std::string* region,
+                          gateway::Credential* cred) {
+        std::string step_err;
+        protocol::Prelogin prelogin;
+        GP_TRACE("flow: prelogin");
+        if (!im.gw->prelogin(which, true, &prelogin, &step_err))
+            return fail("prelogin: " + step_err);
+        if (!prelogin.saml()) {
+            return fail(std::string("the ") + protocol::interface_name(which) +
+                        " asks for a password, not a SAML sign-in; use --user with "
+                        "--password-on-stdin, or --credentials-file");
+        }
+        protocol::SamlResult saml;
+        if (!browser_round(prelogin, on_sign_in, &saml, err))
+            return false;
+        *region = prelogin.region;
+        *cred = {};
+        cred->username = saml.username;
+        cred->secret_field = saml.field;
+        cred->secret = saml.value;
+        return true;
+    };
+
+    const LoginRequest gateway_login = [&im](const gateway::Credential& c, gateway::Challenge* ch,
+                                             std::string* e) { return im.gw->login(c, ch, e); };
+    std::string region;
+    gateway::Credential cred;
+    if (!im.cfg.use_portal) {
+        return sign_in_at(protocol::Interface::Gateway, &region, &cred) &&
+               answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+    }
+
+    if (!sign_in_at(protocol::Interface::Portal, &region, &cred))
+        return false;
+    protocol::PortalConfig portal;
+    const LoginRequest portal_login = [&im, &portal](const gateway::Credential& c,
+                                                     gateway::Challenge* ch, std::string* e) {
+        return im.gw->portal_config(c, &portal, ch, e);
+    };
+    if (answer_challenges(cred, portal_login, nullptr, err) != LoginStatus::Accepted ||
+        !use_gateway(portal, region, err))
+        return false;
+
+    // The portal's cookie spares a second sign-in, if the gateway accepts it.
+    if (!portal.userauthcookie.empty() || !portal.prelogon_userauthcookie.empty()) {
+        gateway::Credential handed_on;
+        handed_on.username = cred.username;
+        const bool user_cookie = !portal.userauthcookie.empty();
+        handed_on.secret_field =
+            user_cookie ? "portal-userauthcookie" : "portal-prelogonuserauthcookie";
+        handed_on.secret = user_cookie ? portal.userauthcookie : portal.prelogon_userauthcookie;
+        if (user_cookie)
+            handed_on.portal_prelogonuserauthcookie = portal.prelogon_userauthcookie;
+        const LoginStatus status = answer_challenges(handed_on, gateway_login, nullptr, err);
+        if (status != LoginStatus::Rejected)
+            return status == LoginStatus::Accepted;
+        GP_TRACE("flow: the gateway did not take the portal's cookie");
+    }
+    return sign_in_at(protocol::Interface::Gateway, &region, &cred) &&
+           answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+}
+
+bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInHook& on_sign_in,
+                               protocol::SamlResult* out, std::string* err) {
+    auto& im = *impl_;
+    auto fail = [err](const std::string& msg) {
+        if (err)
+            *err = msg;
+        return false;
+    };
+    // The one-shot servers last as long as this sign-in.
+    std::unique_ptr<gui::GuiProcess> gui_host;
+    struct Servers {
+        Impl& im;
+        ~Servers() {
+            im.callback.reset();
+            im.auth_server.reset();
+        }
+    } servers{im};
+
+    // Local auth page server (H-2): sends the browser to the identity provider.
+    auth::AuthServerConfig page;
+    page.bind_address = "127.0.0.1";
+    if (prelogin.saml_method == "REDIRECT") {
+        if (!html::valid_redirect_target(prelogin.saml_request,
+                                         im.cfg.security.allowed_redirect_hosts)) {
+            return fail("the SAML sign-in URL (" + trace::redact_url(prelogin.saml_request) +
+                        ") is not allowed; see --allow-redirect-host");
+        }
+        page.redirect_url = prelogin.saml_request;
+    } else {
+        html::Form form;
+        std::string form_err;
+        if (!html::parse_post_form(prelogin.saml_request, im.cfg.security.max_http_response_bytes,
+                                   &form, &form_err))
+            return fail("SAML sign-in page: " + form_err);
+        if (!html::valid_redirect_target(form.action, im.cfg.security.allowed_redirect_hosts)) {
+            return fail("the SAML sign-in URL (" + trace::redact_url(form.action) +
+                        ") is not allowed; see --allow-redirect-host");
+        }
+        page.post_form = std::move(form);
     }
 
     // One-shot callback receiver (H-1): per-session token, size cap, deadline.
-    impl_->callback = std::make_unique<auth::CallbackListener>(impl_->cfg.security);
-    if (!impl_->callback->start(&step_err)) {
-        if (err)
-            *err = "callback listener: " + step_err;
-        return false;
-    }
-    GP_TRACE("flow: browser auth: callback listener on 127.0.0.1:", impl_->callback->port(),
+    std::string step_err;
+    im.callback = std::make_unique<auth::CallbackListener>(im.cfg.security);
+    if (!im.callback->start(&step_err))
+        return fail("callback listener: " + step_err);
+    GP_TRACE("flow: browser auth: callback listener on 127.0.0.1:", im.callback->port(),
              " (one-shot path hidden)");
-
-    // Local auth page server (H-2): tells the user where to authenticate.
-    impl_->auth_server = std::make_unique<auth::AuthServer>(impl_->cfg.security);
-    auth::AuthServerConfig as_cfg;
-    as_cfg.bind_address = "127.0.0.1";
-    as_cfg.port = 0;
-    as_cfg.portal_display_url = impl_->cfg.gateway.base_url + "/sslvpn-login";
-    if (!impl_->auth_server->start(as_cfg, &step_err)) {
-        if (err)
-            *err = "auth server: " + step_err;
-        return false;
-    }
-    GP_TRACE("flow: browser auth: instructions page on 127.0.0.1:", impl_->auth_server->port(),
+    im.auth_server = std::make_unique<auth::AuthServer>(im.cfg.security);
+    if (!im.auth_server->start(page, &step_err))
+        return fail("auth server: " + step_err);
+    GP_TRACE("flow: browser auth: sign-in page on 127.0.0.1:", im.auth_server->port(),
              " (one-shot URL hidden)");
 
     // Optional GUI host: the URL (with its one-time token) goes over STDIN,
     // never argv (H-3). It runs alongside the wait below and is stopped once
     // that ends. Spawn failure is not fatal — the operator can open the URL
     // manually.
-    std::unique_ptr<gui::GuiProcess> gui_host;
-    if (!impl_->cfg.gui_program.empty()) {
+    if (!im.cfg.gui_program.empty()) {
         gui::GuiConfig g;
-        g.program = impl_->cfg.gui_program;
-        gui_host = gui::GuiProcess::start(g, impl_->auth_server->url());
+        g.program = im.cfg.gui_program;
+        gui_host = gui::GuiProcess::start(g, im.auth_server->url());
         if (!gui_host)
             GP_TRACE("flow: browser auth: could not run the GUI program");
     }
 
     // Both servers are up: hand the URLs to the caller (the CLI prints them;
     // tests use this to drive a simulated browser) before blocking.
-    if (on_ready) {
-        std::string callback_url = "http://127.0.0.1:" + std::to_string(impl_->callback->port()) +
-                                   impl_->callback->url_path();
-        on_ready(impl_->auth_server->url(), callback_url);
+    if (on_sign_in) {
+        SignInPage info;
+        info.auth_page_url = im.auth_server->url();
+        info.callback_url =
+            "http://127.0.0.1:" + std::to_string(im.callback->port()) + im.callback->url_path();
+        info.default_browser = prelogin.saml_default_browser;
+        on_sign_in(info);
     }
 
-    auth::CallbackResult cb;
+    std::string link;
     for (;;) {
-        if (auto r = impl_->callback->wait_for_callback(std::chrono::milliseconds(100))) {
-            cb = std::move(*r);
+        if (auto r = im.callback->wait_for_callback(std::chrono::milliseconds(100))) {
+            if (r->status != auth::CallbackResult::Status::Delivered)
+                return fail("browser auth: " + r->reason);
+            link = std::move(r->payload);
             break;
+        }
+        if (im.cfg.poll_sign_in_link) {
+            if (auto pasted = im.cfg.poll_sign_in_link()) {
+                link = std::move(*pasted);
+                break;
+            }
         }
         if (interrupted(err))
             return false;
     }
-    gui_host.reset();
-    if (cb.status != auth::CallbackResult::Status::Delivered) {
-        if (err)
-            *err = "browser auth: " + cb.reason;
-        return false;
-    }
-    GP_TRACE("flow: browser auth: callback received (", cb.payload.size(), " bytes)");
 
-    // The GP browser plugin posts "globalprotectcallback:<payload>"; enforce the
-    // marker so an arbitrary local page cannot inject a session.
-    static const char kMarker[] = "globalprotectcallback:";
-    if (cb.payload.compare(0, sizeof kMarker - 1, kMarker) != 0) {
-        if (err)
-            *err = "browser auth: callback payload missing the globalprotectcallback marker";
-        return false;
-    }
-    std::string payload = cb.payload.substr(sizeof kMarker - 1);
-    if (payload.empty()) {
-        if (err)
-            *err = "browser auth: empty callback payload";
-        return false;
-    }
-
-    // The one-shot servers have done their job; stop them before the next hop.
-    impl_->callback->stop();
-    impl_->auth_server->stop();
-    impl_->callback.reset();
-    impl_->auth_server.reset();
-
-    if (!impl_->gw->saml_login(payload, impl_->cfg.callback_return_path,
-                               impl_->cfg.callback_field_name, &step_err)) {
-        // step_err never contains the payload (guaranteed by GatewayClient).
-        if (err)
-            *err = "saml_login: " + step_err;
-        return false;
-    }
-    return finish_connect_and_tunnel(std::move(backend), err);
+    std::string parse_err;
+    if (!protocol::parse_saml_callback(link, out, &parse_err))
+        return fail("browser auth: " + parse_err);
+    GP_TRACE("flow: browser auth: signed in (", link.size(), " byte link)");
+    return true;
 }
 
-bool ClientFlow::finish_connect_and_tunnel(std::unique_ptr<tunnel::TunnelTransport> backend,
-                                           std::string* err) {
+bool ClientFlow::finish(std::unique_ptr<tunnel::TunnelTransport> backend, std::string* err) {
+    auto& im = *impl_;
+    // The session is open from here on: log out again if the rest fails.
+    struct LogoutOnFailure {
+        gateway::GatewayClient& gw;
+        bool armed = true;
+        ~LogoutOnFailure() {
+            std::string e;
+            if (armed && !gw.logout(&e))
+                GP_TRACE("flow: ", e);
+        }
+    } guard{*im.gw};
+
     if (interrupted(err))
         return false;
     std::string step_err;
     GP_TRACE("flow: connect");
-    if (!impl_->gw->connect(&step_err)) {
+    if (!im.gw->connect(im.app_version, &step_err)) {
         if (err)
-            *err = "connect: " + step_err;
+            *err = step_err;
         return false;
     }
+    im.endpoint = im.gw->tunnel_endpoint();
+    im.settings = im.gw->tunnel_settings();
 
     if (interrupted(err))
         return false;
 
-    if (impl_->cfg.want_tunnel) {
-        impl_->tunnel =
-            std::make_unique<tunnel::TunnelClient>(impl_->cfg.security, std::move(backend));
-        tunnel::TunnelConfig tcfg = impl_->cfg.tunnel_cfg;
-        tcfg.endpoint_url = impl_->gw->tunnel_endpoint();
-        std::string cookie_header =
-            cookie_header_for(impl_->gw->store(), impl_->gw->tunnel_endpoint());
+    if (im.cfg.want_tunnel) {
+        im.tunnel = std::make_unique<tunnel::TunnelClient>(im.cfg.security, std::move(backend));
+        tunnel::TunnelConfig tcfg = im.cfg.tunnel_cfg;
+        tcfg.endpoint_url = im.endpoint;
         GP_TRACE("flow: tunnel connect: ", trace::redact_url(tcfg.endpoint_url),
                  " (proto=", tcfg.proto, ")");
-        if (!impl_->tunnel->connect(tcfg, cookie_header, &step_err)) {
+        if (!im.tunnel->connect(tcfg, im.gw->auth_cookie().to_string(), &step_err)) {
             if (err)
                 *err = "tunnel: " + step_err;
             return false;
         }
     }
+    guard.armed = false;
 
-    // Session-extension loop: renews the portal session TTL until stop().
-    impl_->ext_stop.store(false);
-    impl_->extensions.store(0);
-    impl_->renewal_failures.store(0);
-    impl_->expired.store(false);
-    GP_TRACE("flow: session extension loop started (every ", impl_->cfg.session_extend_interval_s,
-             "s)");
-    impl_->ext_thread = std::thread([this] { extension_loop(); });
+    // Session check loop: notices when the gateway drops the session.
+    im.check_stop.store(false);
+    GP_TRACE("flow: session check loop started (every ", im.cfg.check_interval_s, "s)");
+    im.check_thread = std::thread([this] { check_loop(); });
     return true;
 }
 
-void ClientFlow::extension_loop() {
-    auto interval = std::chrono::seconds(impl_->cfg.session_extend_interval_s);
-    while (!impl_->ext_stop.load()) {
+void ClientFlow::check_loop() {
+    auto& im = *impl_;
+    const auto interval = std::chrono::seconds(im.cfg.check_interval_s);
+    while (!im.check_stop.load()) {
         {
-            std::unique_lock<std::mutex> lk(impl_->ext_mu);
-            impl_->ext_cv.wait_for(lk, interval, [&] { return impl_->ext_stop.load(); });
+            std::unique_lock<std::mutex> lk(im.check_mu);
+            im.check_cv.wait_for(lk, interval, [&] { return im.check_stop.load(); });
         }
-        if (impl_->ext_stop.load())
+        if (im.check_stop.load())
             break;
-        // Renewal failures are not fatal (the gateway may be briefly unreachable):
-        // they are reported and retried on the next tick. An expired session
-        // cannot be renewed, so the loop ends there.
+        // Failures are not fatal (the gateway may be briefly unreachable): they
+        // are reported and retried on the next tick. An expired session cannot
+        // be revived, so the loop ends there.
         std::string err;
-        if (impl_->gw->extend_session(&err)) {
-            impl_->extensions.fetch_add(1);
+        if (im.gw->check_session(&err)) {
+            im.hip_needed.store(im.gw->hip_report_needed());
+            im.checks.fetch_add(1);
             continue;
         }
-        GP_TRACE("flow: session renewal failed: ", err);
+        GP_TRACE("flow: session check failed: ", err);
         {
-            std::lock_guard<std::mutex> lk(impl_->error_mu);
-            impl_->renewal_error = err;
+            std::lock_guard<std::mutex> lk(im.error_mu);
+            im.check_error = err;
         }
-        impl_->renewal_failures.fetch_add(1);
-        if (impl_->gw->session_expired()) {
-            impl_->expired.store(true);
+        im.failures.fetch_add(1);
+        if (im.gw->session_expired()) {
+            im.expired.store(true);
             break;
         }
     }
@@ -483,26 +675,31 @@ void ClientFlow::extension_loop() {
 void ClientFlow::stop() {
     if (!impl_)
         return;
+    auto& im = *impl_;
     // Repeatable: each step is a no-op once done, so a flow can run again.
-    const bool was_running = impl_->ext_thread.joinable();
+    const bool was_running = im.check_thread.joinable();
     {
         // Set under the mutex, or the loop could miss the wake-up and sleep for
-        // a whole renewal interval.
-        std::lock_guard<std::mutex> lk(impl_->ext_mu);
-        impl_->ext_stop.store(true);
+        // a whole interval.
+        std::lock_guard<std::mutex> lk(im.check_mu);
+        im.check_stop.store(true);
     }
-    impl_->ext_cv.notify_all();
+    im.check_cv.notify_all();
     if (was_running)
-        impl_->ext_thread.join();
+        im.check_thread.join();
     // Stopped, not destroyed: metadata() stays readable until the next run.
-    if (impl_->tunnel)
-        impl_->tunnel->disconnect();
-    if (impl_->callback)
-        impl_->callback->stop();
-    if (impl_->auth_server)
-        impl_->auth_server->stop();
+    if (im.tunnel)
+        im.tunnel->disconnect();
+    // Invalidate the cookie, unless the gateway has done so itself.
+    std::string err;
+    if (im.gw && !im.expired.load() && !im.gw->logout(&err))
+        GP_TRACE("flow: ", err);
+    if (im.callback)
+        im.callback->stop();
+    if (im.auth_server)
+        im.auth_server->stop();
     if (was_running)
-        GP_TRACE("flow: stopped after ", impl_->extensions.load(), " session renewal(s)");
+        GP_TRACE("flow: stopped after ", im.checks.load(), " session check(s)");
 }
 
 const tunnel::SessionMetadata* ClientFlow::metadata() const {
@@ -510,24 +707,36 @@ const tunnel::SessionMetadata* ClientFlow::metadata() const {
 }
 
 const std::string& ClientFlow::tunnel_endpoint() const {
-    return impl_->gw->tunnel_endpoint();
+    return impl_->endpoint;
 }
 
-int ClientFlow::session_extensions() const {
-    return impl_->extensions.load();
+const std::string& ClientFlow::gateway_name() const {
+    return impl_->gateway_name;
 }
 
-int ClientFlow::renewal_failures() const {
-    return impl_->renewal_failures.load();
+const protocol::TunnelSettings& ClientFlow::tunnel_settings() const {
+    return impl_->settings;
 }
 
-std::string ClientFlow::last_renewal_error() const {
+int ClientFlow::session_checks() const {
+    return impl_->checks.load();
+}
+
+int ClientFlow::check_failures() const {
+    return impl_->failures.load();
+}
+
+std::string ClientFlow::last_check_error() const {
     std::lock_guard<std::mutex> lk(impl_->error_mu);
-    return impl_->renewal_error;
+    return impl_->check_error;
 }
 
 bool ClientFlow::session_expired() const {
     return impl_->expired.load();
+}
+
+bool ClientFlow::hip_report_needed() const {
+    return impl_->hip_needed.load();
 }
 
 bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* err) {
@@ -555,6 +764,7 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
     };
 
     bool have_gateway = false;
+    bool have_portal = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next_value = [&](const char* what) -> const char* {
@@ -567,20 +777,23 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
             return argv[++i];
         };
 
-        if (a == "--gateway") {
-            const char* v = next_value("--gateway");
+        if (a == "--gateway" || a == "--portal") {
+            const char* v = next_value(a.c_str());
             if (!v)
                 return false;
             out.gateway.gateway_host = v;
-            have_gateway = true;
-            // Default origin unless --base-url was given explicitly.
-            if (out.gateway.base_url.empty())
-                out.gateway.base_url = std::string("https://") + v;
+            out.use_portal = a == "--portal";
+            (out.use_portal ? have_portal : have_gateway) = true;
         } else if (a == "--base-url") {
             const char* v = next_value("--base-url");
             if (!v)
                 return false;
             out.gateway.base_url = v;
+        } else if (a == "--portal-gateway") {
+            const char* v = next_value("--portal-gateway");
+            if (!v)
+                return false;
+            out.portal_gateway = v;
         } else if (a == "--user") {
             const char* v = next_value("--user");
             if (!v)
@@ -623,22 +836,12 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
                 return false;
             if (!positive_int(v, &out.posture_check.timeout_ms))
                 return fail("invalid --posture-timeout-ms value: " + std::string(v));
-        } else if (a == "--extend-interval-s") {
-            const char* v = next_value("--extend-interval-s");
+        } else if (a == "--check-interval-s" || a == "--extend-interval-s") {  // old name
+            const char* v = next_value(a.c_str());
             if (!v)
                 return false;
-            if (!positive_int(v, &out.session_extend_interval_s))
-                return fail("invalid --extend-interval-s value: " + std::string(v));
-        } else if (a == "--callback-return-path") {
-            const char* v = next_value("--callback-return-path");
-            if (!v)
-                return false;
-            out.callback_return_path = v;
-        } else if (a == "--callback-field") {
-            const char* v = next_value("--callback-field");
-            if (!v)
-                return false;
-            out.callback_field_name = v;
+            if (!positive_int(v, &out.check_interval_s))
+                return fail("invalid " + a + " value: " + std::string(v));
         } else if (const int arity = SecurityOptions::switch_arity(a); arity >= 0) {
             i += arity;  // already parsed by SecurityOptions::from_args
         } else if (a != "--verbose" && a != "-v" && a != "--help" && a != "-h") {
@@ -651,10 +854,13 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
         }
     }
 
-    if (!have_gateway)
-        return fail("missing required --gateway <host>");
+    if (have_gateway == have_portal)
+        return fail("give exactly one of --portal <host> and --gateway <host>");
+    if (have_gateway && !out.portal_gateway.empty())
+        return fail("--portal-gateway only applies to --portal");
+    // Default origin unless --base-url was given explicitly.
     if (out.gateway.base_url.empty())
-        return fail("missing gateway origin (--base-url)");
+        out.gateway.base_url = "https://" + out.gateway.gateway_host;
     if (out.password_on_stdin && !out.credentials_file.empty())
         return fail("--password-on-stdin and --credentials-file are mutually exclusive");
 
