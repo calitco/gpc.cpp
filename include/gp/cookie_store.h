@@ -39,7 +39,8 @@ struct Cookie {
 // is used when no Domain attribute is present; such cookies stay host-only.
 // Returns nullopt when the cookie-pair name or value is empty, contains
 // control characters / tabs (header-injection defense for re-emitted Cookie
-// headers), or the pair is malformed. Attributes recognized: Domain, Path,
+// headers), the pair is malformed, or the Domain attribute does not cover
+// `default_domain`. Attributes recognized: Domain, Path,
 // Expires, Max-Age (overrides Expires; <= 0 means already expired), Secure,
 // HttpOnly. Unparseable Expires/Path values are ignored per spec.
 std::optional<Cookie> parse_set_cookie(const std::string& header_value,
@@ -51,20 +52,26 @@ class Store {
     // cookies.txt to 0600 regardless of umask; if enforcement fails (e.g. not
     // the owner) the call fails closed. On success ok() is true; a malformed
     // existing file yields a store with only its valid lines plus skipped_().
+    // Missing parents are created 0700; a directory owned by another user is
+    // refused.
     static Store open(const std::string& dir, std::string* err = nullptr);
+    // $XDG_RUNTIME_DIR/gpclient/cookies, else ~/.local/state/gpclient/cookies,
+    // else /tmp/gpclient-cookies-<uid>.
+    static std::string default_dir();
     bool ok() const { return ok_; }
     size_t skipped_lines() const { return skipped_; }
 
-    // Upsert by (domain, path, name). Returns false (and persists nothing) if
-    // name/value contain characters that cannot be represented in the file
-    // format (tabs, newlines) or if the on-disk write fails.
+    // Upsert by (domain, path, name); an already expired cookie deletes the
+    // stored one instead. Returns false if name/value contain characters that
+    // cannot be represented in the file format (tabs, newlines) or if the
+    // on-disk write fails.
     bool set(const Cookie& c, std::string* err = nullptr);
 
     // Exact (domain, path, name) lookup.
     std::optional<Cookie> find(const std::string& domain, const std::string& path,
                                const std::string& name) const;
 
-    // Cookies to send to `host` (request `path`) over `https`: domain-match
+    // Cookies to send to `host` (request `path`, query ignored) over `https`: domain-match
     // (host == domain, or subdomain when the cookie is not host-only), RFC 6265
     // path prefix match, secure cookies only on https, expired cookies pruned.
     // Ordered by path length (longest first) then name, for determinism.
