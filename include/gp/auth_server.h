@@ -17,6 +17,7 @@
 #include <optional>
 #include <string>
 
+#include "gp/html_form.h"
 #include "gp/security_options.h"
 
 namespace gp::auth {
@@ -29,6 +30,9 @@ struct AuthServerConfig {
     std::string portal_display_url;
     // If set, serve a 302 to this URL instead of HTML. Validated at start().
     std::optional<std::string> redirect_url;
+    // If set, serve a page that submits this form (the SAML POST binding). The
+    // page is generated here, with every value escaped. Validated at start().
+    std::optional<html::Form> post_form;
 };
 
 struct AuthServerResult {

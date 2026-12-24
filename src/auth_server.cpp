@@ -77,6 +77,25 @@ AuthServer::~AuthServer() {
 }
 
 namespace {
+// The identity provider gets the request the gateway made, by way of a form
+// that submits itself.
+std::string render_post_page(const html::Form& form) {
+    std::ostringstream oss;
+    oss << "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">\n"
+        << "<title>Signing in</title></head>\n<body>\n"
+        << "<form id=\"saml\" method=\"post\" action=\"" << html::escape_text(form.action)
+        << "\">\n";
+    for (const auto& [name, value] : form.fields) {
+        oss << "<input type=\"hidden\" name=\"" << html::escape_text(name) << "\" value=\""
+            << html::escape_text(value) << "\">\n";
+    }
+    // Called through the prototype: a field named "submit" would hide submit().
+    oss << "<button type=\"submit\">Continue to sign in</button>\n</form>\n"
+        << "<script>HTMLFormElement.prototype.submit.call(document.getElementById('saml'));"
+        << "</script>\n</body></html>\n";
+    return oss.str();
+}
+
 // Locally generated template. The ONLY dynamic values are escaped before
 // interpolation; there is no path where raw portal HTML reaches the page.
 std::string render_page(const AuthServerConfig& cfg) {
@@ -118,6 +137,13 @@ bool AuthServer::start(const AuthServerConfig& cfg, std::string* err) {
         !html::valid_redirect_target(*cfg.redirect_url, im.opts.allowed_redirect_hosts)) {
         if (err)
             *err = "refusing to serve: invalid redirect target '" + *cfg.redirect_url + "'";
+        return false;
+    }
+
+    if (cfg.post_form.has_value() &&
+        !html::valid_redirect_target(cfg.post_form->action, im.opts.allowed_redirect_hosts)) {
+        if (err)
+            *err = "refusing to serve: invalid form target '" + cfg.post_form->action + "'";
         return false;
     }
 
@@ -164,7 +190,9 @@ void AuthServer::Impl::handle(int fd, net::Deadline deadline) {
         net::send_response_ext(fd, "302 Found", "", "text/plain",
                                {"Location: " + *cfg.redirect_url});
     } else {
-        net::send_response(fd, "200 OK", render_page(cfg), "text/html; charset=utf-8");
+        net::send_response(fd, "200 OK",
+                           cfg.post_form ? render_post_page(*cfg.post_form) : render_page(cfg),
+                           "text/html; charset=utf-8");
     }
     publish(AuthServerResult::Status::Visited, "one-shot URL visited");
 }

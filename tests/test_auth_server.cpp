@@ -51,6 +51,41 @@ TEST(authserver, page_escapes_portal_values) {
     (void)r;
 }
 
+TEST(authserver, post_form_mode_serves_an_escaped_self_submitting_form) {
+    SecurityOptions o;
+    AuthServer s(o);
+    AuthServerConfig cfg;
+    gp::html::Form form;
+    form.action = "https://idp.example.com/sso?a=1&b=\"2";
+    form.fields = {{"SAMLRequest", "PHNhbWw+"}, {"submit", "\"><script>alert(1)</script>"}};
+    cfg.post_form = form;
+    CHECK(s.start(cfg));
+    const std::string raw = testnet::http_roundtrip("127.0.0.1", s.port(), "GET", "/" + s.token());
+    CHECK(testnet::status_of(raw).find("200") != std::string::npos);
+    const std::string body = testnet::body_of(raw);
+    CHECK(body.find("method=\"post\" action=\"https://idp.example.com/sso?a=1&amp;b=&quot;2\"") !=
+          std::string::npos);
+    CHECK(body.find("name=\"SAMLRequest\" value=\"PHNhbWw+\"") != std::string::npos);
+    CHECK(body.find("alert(1)</script>") == std::string::npos);  // escaped
+    // A field called "submit" must not break the self-submission.
+    CHECK(body.find("HTMLFormElement.prototype.submit.call") != std::string::npos);
+}
+
+TEST(authserver, post_form_target_is_validated) {
+    SecurityOptions o;
+    o.allowed_redirect_hosts = {"idp.example.com"};
+    for (const char* action : {"javascript:alert(1)", "https://other.example.com/x", "/x"}) {
+        AuthServer s(o);
+        AuthServerConfig cfg;
+        gp::html::Form form;
+        form.action = action;
+        cfg.post_form = form;
+        std::string err;
+        CHECK(!s.start(cfg, &err));
+        CHECK(!err.empty());
+    }
+}
+
 TEST(authserver, redirect_mode_sends_302) {
     SecurityOptions o;
     AuthServer s(o);
