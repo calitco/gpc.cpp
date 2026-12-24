@@ -452,6 +452,16 @@ TEST(tunnel, concurrent_clients_do_not_share_state) {
     CHECK(!c1.metadata()->present);  // t1 sent no metadata
 }
 
+TEST(tunnel, config_allows_at_sign_outside_the_authority) {
+    TunnelConfig c{"https://gw.example.com/tunnel?user=alice@corp.example", "ipsec"};
+    std::string err;
+    CHECK(validate_tunnel_config(c, &err));
+    c.endpoint_url = "https://gw.example.com\\@evil.example/";
+    CHECK(!validate_tunnel_config(c, &err));
+    c.endpoint_url = "https://alice@gw.example.com";
+    CHECK(!validate_tunnel_config(c, &err));
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }

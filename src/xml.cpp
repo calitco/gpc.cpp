@@ -288,6 +288,23 @@ struct Parser {
         return parse_children(el);
     }
 
+    // Whitespace, comments and processing instructions ("Misc" in XML 1.0),
+    // allowed before and after the root element.
+    bool skip_misc() {
+        for (;;) {
+            skip_ws();
+            if (doc.compare(i, 4, "<!--") == 0) {
+                if (!skip_comment())
+                    return false;
+            } else if (doc.compare(i, 2, "<?") == 0) {
+                if (!skip_pi())
+                    return false;
+            } else {
+                return true;
+            }
+        }
+    }
+
     bool run(Element* root) {
         // Strip UTF-8 BOM.
         if (doc.size() >= 3 && static_cast<unsigned char>(doc[0]) == 0xEF &&
@@ -299,13 +316,8 @@ struct Parser {
             if (doc[p] == '\0')
                 return fail("NUL byte in document");
         }
-        skip_ws();
-        // Optional XML declaration.
-        if (i + 1 < doc.size() && doc[i] == '<' && doc[i + 1] == '?') {
-            if (!skip_pi())
-                return false;
-            skip_ws();
-        }
+        if (!skip_misc())  // includes the XML declaration
+            return false;
         if (i + 1 < doc.size() && doc[i] == '<' && doc[i + 1] == '!') {
             return fail("DOCTYPE/declarations are not allowed (XXE protection)");
         }
@@ -314,7 +326,8 @@ struct Parser {
         ++i;
         if (!parse_element(root))
             return false;
-        skip_ws();
+        if (!skip_misc())
+            return false;
         if (i != doc.size())
             return fail("trailing content after root element");
         return true;
