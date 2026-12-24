@@ -98,7 +98,8 @@ TEST(http, total_timeout_fires_on_slow_server) {
     auto elapsed = std::chrono::steady_clock::now() - t0;
     CHECK(!r.ok);
     CHECK(r.error.find("timeout") != std::string::npos);
-    CHECK(elapsed < std::chrono::seconds(3));  // did NOT wait for the server
+    CHECK(elapsed >= std::chrono::milliseconds(900));  // the 1 s timeout, not 1 ms
+    CHECK(elapsed < std::chrono::seconds(3));          // did NOT wait for the server
 }
 
 TEST(http, post_sends_body_and_content_type) {
@@ -291,6 +292,26 @@ TEST(http, status_is_read_from_http2_responses) {
     auto r = f.fetch(o, /*http2=*/true);
     CHECK(r.ok);
     CHECK_EQ(r.status_code, 200L);
+    CHECK_EQ(r.body, std::string("ok"));
+}
+
+// The timeouts are in seconds: an ordinary network delay must not trip them.
+TEST(http, default_timeouts_allow_a_slow_reply) {
+    LocalServer srv;
+    CHECK(srv.start([](int cfd) {
+        gp::net::ParsedRequest req;
+        if (!gp::net::parse_request_head(cfd, req, 8192,
+                                         gp::net::Clock::now() + std::chrono::seconds(5)))
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        const std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+        gp::net::send_all(cfd, resp.data(), resp.size());
+    }));
+    SecurityOptions o;
+    gp::http::HttpClient c(o);
+    auto r = c.get("http://127.0.0.1:" + std::to_string(srv.port) + "/");
+    CHECK(r.ok);
     CHECK_EQ(r.body, std::string("ok"));
 }
 
