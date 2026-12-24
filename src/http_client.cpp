@@ -150,6 +150,8 @@ bool configure(CURL* c, const SecurityOptions& opts) {
     // the explicit --ignore-tls-errors switch.
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, opts.allow_insecure_tls ? 0L : 1L);
     curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, opts.allow_insecure_tls ? 0L : 2L);
+    // Never hand loopback requests to a proxy from the environment.
+    curl_easy_setopt(c, CURLOPT_NOPROXY, "localhost,127.0.0.0/8,::1");
     bool ok = true;
     // A resumed session skips certificate verification (and so the pin).
     ok &= curl_easy_setopt(c, CURLOPT_SSL_SESSIONID_CACHE, 0L) == CURLE_OK;

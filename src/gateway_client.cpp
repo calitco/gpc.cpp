@@ -5,6 +5,8 @@
 //     cookie ingestion
 #include "gp/gateway_client.h"
 
+#include <arpa/inet.h>
+
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -78,14 +80,9 @@ std::string url_path(const std::string& url) {
     return (slash == std::string::npos) ? "/" : url.substr(slash);
 }
 
-// Path only, query stripped: session tokens (IKEY=..., key=...) ride in
-// query strings and must never reach trace lines (M-3).
+// Path only, query stripped: what traces and error messages may show (M-3).
 std::string trace_path(const std::string& url) {
-    std::string p = url_path(url);
-    auto q = p.find('?');
-    if (q != std::string::npos)
-        p.resize(q);
-    return p;
+    return trace::redact_url(url_path(url));
 }
 
 // Decode the five predefined entities plus numeric refs. Unknown references
@@ -414,8 +411,19 @@ std::string host_of(const std::string& base_url) {
     auto slash = base_url.find('/', start);
     std::string hostport = (slash == std::string::npos) ? base_url.substr(start)
                                                         : base_url.substr(start, slash - start);
+    if (!hostport.empty() && hostport.front() == '[') {  // IPv6 literal
+        const auto close = hostport.find(']');
+        return (close == std::string::npos) ? hostport : hostport.substr(0, close + 1);
+    }
     auto colon = hostport.rfind(':');
     return (colon == std::string::npos) ? hostport : hostport.substr(0, colon);
+}
+
+bool is_loopback_host(const std::string& host) {
+    if (to_lower(host) == "localhost" || host == "[::1]")
+        return true;
+    in_addr a{};
+    return inet_pton(AF_INET, host.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127;
 }
 
 }  // namespace
@@ -444,6 +452,14 @@ std::unique_ptr<GatewayClient> GatewayClient::create(const SecurityOptions& opts
     }
     if (host_of(cfg.base_url).empty())
         return fail("base_url has no host");
+    // Userinfo would make the host check below look at the wrong host.
+    if (cfg.base_url.find('@') != std::string::npos)
+        return fail("base_url must not contain '@' (no embedded credentials)");
+    if (plain_http && !is_loopback_host(host_of(cfg.base_url))) {
+        return fail(
+            "base_url must use https: the password and session cookies would be sent in "
+            "cleartext (http is allowed for loopback test servers only)");
+    }
 
     std::string serr;
     cookies::Store store = cookies::Store::open(cookie_dir, &serr);
@@ -535,7 +551,7 @@ http::HttpResponse GatewayClient::get(const std::string& url, std::string* err) 
     } else {
         GP_TRACE("http: GET ", trace_path(url), " failed: ", res.error);
         if (err)
-            *err = "GET " + url_path(url) + ": " + res.error;
+            *err = "GET " + trace_path(url) + ": " + res.error;
     }
     return res;
 }
@@ -557,7 +573,7 @@ http::HttpResponse GatewayClient::post(
     } else {
         GP_TRACE("http: POST ", trace_path(url), " failed: ", res.error);
         if (err)
-            *err = "POST " + url_path(url) + ": " + res.error;
+            *err = "POST " + trace_path(url) + ": " + res.error;
     }
     return res;
 }
@@ -729,7 +745,8 @@ bool GatewayClient::saml_login(const std::string& payload, const std::string& re
 
     std::vector<std::pair<std::string, std::string>> fields = {{field_name, payload}};
     std::string url = cfg_.base_url + return_path;
-    GP_TRACE("saml_login: posting callback payload to ", return_path, " as '", field_name, "' (",
+    GP_TRACE("saml_login: posting callback payload to ", trace::redact_url(return_path), " as '",
+             field_name, "' (",
              payload.size(), " bytes)");
     http::HttpResponse res;
     bool first_hop = true;
@@ -858,9 +875,8 @@ bool GatewayClient::connect(std::string* err) {
         return false;
     }
 
-    // Remember the portal form for extend_session(). The endpoint is already
-    // printed by gpclient on success, so tracing it adds no new exposure.
-    GP_TRACE("connect: tunnel endpoint = ", tunnel_endpoint_);
+    // Remember the portal form for extend_session().
+    GP_TRACE("connect: tunnel endpoint = ", trace::redact_url(tunnel_endpoint_));
     have_portal_form_ = true;
     portal_action_ = action_url;
     portal_fields_ = std::move(fields);
