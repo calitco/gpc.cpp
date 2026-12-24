@@ -5,6 +5,8 @@
 #include <openssl/rand.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 
@@ -65,22 +67,33 @@ std::string json_escape(const std::string& s) {
 // answers pings inline, and treats close/protocol errors as session end.
 class WsConn {
    public:
-    explicit WsConn(int fd) : fd_(fd) {}
+    WsConn(int fd, net::Deadline deadline, size_t max_message)
+        : fd_(fd), deadline_(deadline), max_message_(max_message) {}
 
-    // Read one complete text/binary message. Returns false on EOF, timeout,
-    // protocol error, or peer Close (a Close ack is sent in that case).
+    // Read one complete text/binary message of at most max_message bytes.
+    // Returns false on EOF, deadline, protocol error, an oversized message, or
+    // peer Close (a Close ack is sent in that case).
     bool read_message(std::string& out) {
         std::vector<unsigned char> msg;
         bool in_msg = false;
         for (;;) {
             for (;;) {
+                // Refuse from the header alone, before buffering the payload.
+                uint64_t declared = 0;
+                const bool data_frame = !buf_.empty() && (buf_[0] & 0x08) == 0;
+                if (data_frame &&
+                    ws::declared_payload_length(buf_.data(), buf_.size(), &declared) &&
+                    declared > max_message_ - msg.size()) {
+                    close_too_large();
+                    return false;
+                }
                 long long fsz = ws::frame_size(buf_.data(), buf_.size());
                 if (fsz == 0)
                     return false;  // malformed frame
                 if (fsz > 0 && buf_.size() >= static_cast<size_t>(fsz))
                     break;
                 if (!recv_more())
-                    return false;  // timeout or EOF
+                    return false;  // deadline or EOF
             }
             ws::Frame f;
             size_t consumed = 0;
@@ -122,17 +135,35 @@ class WsConn {
             net::send_all(fd_, frame.data(), frame.size());
     }
 
+    // Close with status 1009 (message too big), then discard what the peer is
+    // still sending for a moment: closing with unread input resets the
+    // connection and can lose the Close frame.
+    void close_too_large() {
+        static const char kPayload[] = "\x03\xf1message too large";
+        send_frame(ws::Opcode::kClose, reinterpret_cast<const unsigned char*>(kPayload),
+                   sizeof kPayload - 1);
+        ::shutdown(fd_, SHUT_WR);
+        const auto until = std::min(deadline_, net::Clock::now() + std::chrono::seconds(1));
+        char sink[4096];
+        size_t drained = 0;
+        ssize_t n;
+        while (drained < (1u << 20) && (n = net::recv_before(fd_, sink, sizeof sink, until)) > 0)
+            drained += static_cast<size_t>(n);
+    }
+
    private:
     bool recv_more() {
         char tmp[4096];
-        ssize_t n = ::recv(fd_, tmp, sizeof tmp, 0);
+        ssize_t n = net::recv_before(fd_, tmp, sizeof tmp, deadline_);
         if (n <= 0)
-            return false;  // timeout or EOF
+            return false;  // deadline or EOF
         buf_.insert(buf_.end(), tmp, tmp + n);
         return true;
     }
 
     int fd_;
+    const net::Deadline deadline_;
+    const size_t max_message_;
     std::vector<unsigned char> buf_;
 };
 
@@ -167,6 +198,8 @@ std::unique_ptr<ServiceDaemon> ServiceDaemon::start(const DaemonConfig& cfg, std
     }
 
     d->stopping_ = false;
+    d->connections_ = std::make_unique<gp::net::ConnectionSet>(
+        static_cast<size_t>(std::max(cfg.max_connections, 0)));
     // Raw pointer: the daemon outlives its acceptor (the destructor joins it),
     // and unique_ptr cannot be captured by value.
     ServiceDaemon* self = d.get();
@@ -181,21 +214,13 @@ ServiceDaemon::~ServiceDaemon() {
 void ServiceDaemon::stop() {
     if (stopping_.exchange(true))
         return;
-    if (listener_)
-        listener_->close_fd();  // unblocks accept_with_timeout
     if (acceptor_.joinable())
-        acceptor_.join();
-    listener_.reset();  // only after the acceptor has stopped using it
-    std::vector<std::unique_ptr<std::thread>> handlers;
-    {
-        std::lock_guard<std::mutex> lk(threads_mu_);
-        handlers.swap(handlers_);
-    }
-    for (auto& h : handlers) {
-        if (h->joinable())
-            h->join();
-    }
-    ::unlink(lock_path_.c_str());
+        acceptor_.join();  // notices stopping_ within one accept slice
+    listener_.reset();     // only after the acceptor has stopped using it
+    if (connections_)
+        connections_->close_all();
+    if (!lock_path_.empty())
+        ::unlink(lock_path_.c_str());
 }
 
 pid_t ServiceDaemon::pid() const {
@@ -204,27 +229,24 @@ pid_t ServiceDaemon::pid() const {
 
 void ServiceDaemon::accept_loop() {
     while (!stopping_) {
+        connections_->expire();  // enforce the absolute lifetime
         int cfd = listener_->accept_with_timeout(100);
         if (cfd < 0)
             continue;  // timeout or stopping
-        if (active_ >= cfg_.max_connections) {
-            ::close(cfd);  // over the cap: drop immediately
-            continue;
-        }
-        active_++;
-        std::lock_guard<std::mutex> lk(threads_mu_);
-        handlers_.push_back(std::make_unique<std::thread>([this, cfd] {
-            net::set_recv_timeout(cfd, cfg_.conn_lifetime_ms);
-            handle_conn(cfd);
-            ::close(cfd);
-            active_--;
-        }));
+        const auto deadline =
+            net::Clock::now() + std::chrono::milliseconds(cfg_.conn_lifetime_ms);
+        // Over the cap the connection is dropped immediately.
+        connections_->spawn(
+            cfd, [this, deadline](int fd) { handle_conn(fd, deadline); }, deadline);
     }
 }
 
-void ServiceDaemon::handle_conn(int fd) {
+void ServiceDaemon::handle_conn(int fd, std::chrono::steady_clock::time_point deadline) {
+    // The request head gets much less time than the session as a whole.
+    const auto head_deadline = std::min(deadline, net::Clock::now() + std::chrono::seconds(10));
+    net::set_send_timeout(fd, 10000);
     net::ParsedRequest req;
-    if (!net::parse_request_head(fd, req, 8192))
+    if (!net::parse_request_head(fd, req, 8192, head_deadline))
         return;
 
     if (req.method == "GET" && req.path == "/health") {
@@ -235,7 +257,10 @@ void ServiceDaemon::handle_conn(int fd) {
     if (req.method == "GET" && req.path == "/ws") {
         const std::string* key = find_header(req, "sec-websocket-key");
         const std::string* upgrade = find_header(req, "upgrade");
-        if (!key || key->empty() || !upgrade || upgrade->find("websocket") == std::string::npos) {
+        std::string token = upgrade ? *upgrade : "";
+        for (auto& c : token)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (!key || key->empty() || token.find("websocket") == std::string::npos) {
             net::send_response(fd, "400 Bad Request", "missing websocket headers");
             return;
         }
@@ -246,21 +271,20 @@ void ServiceDaemon::handle_conn(int fd) {
             "Sec-WebSocket-Accept: " +
             ws::accept_key(*key) + "\r\n\r\n";
         net::send_all(fd, resp.data(), resp.size());
-        ws_session(fd, *key);
+        ws_session(fd, deadline);
         return;
     }
 
     net::send_response(fd, "404 Not Found", "not found");
 }
 
-bool ServiceDaemon::ws_session(int fd, const std::string& ws_key) {
-    (void)ws_key;  // already validated + used for the Accept header
-    WsConn conn(fd);
+bool ServiceDaemon::ws_session(int fd, std::chrono::steady_clock::time_point deadline) {
+    // Wire format per message: 12-byte nonce || ciphertext || 16-byte tag.
+    WsConn conn(fd, deadline, cfg_.max_message_bytes + aead::kNonceSize + aead::kTagSize);
     for (;;) {
-        // Wire format per message: 12-byte nonce || ciphertext || 16-byte tag.
         std::string wire;
         if (!conn.read_message(wire))
-            return false;  // closed or protocol error
+            return false;  // closed, oversized or protocol error
         if (wire.size() < aead::kNonceSize + aead::kTagSize) {
             return false;  // too short to be a sealed message: fail closed
         }
@@ -271,12 +295,6 @@ bool ServiceDaemon::ws_session(int fd, const std::string& ws_key) {
         if (!aead::open(cfg_.key.bytes(), nonce, wire.data() + aead::kNonceSize,
                         wire.size() - aead::kNonceSize, &plaintext)) {
             return false;  // authentication failure: fail closed, no reply
-        }
-        if (plaintext.size() > cfg_.max_message_bytes) {
-            const char* msg = "message too large";
-            conn.send_frame(ws::Opcode::kClose, reinterpret_cast<const unsigned char*>(msg),
-                            strlen(msg));
-            return false;
         }
 
         std::string reply = dispatch(plaintext);  // always valid JSON (error if bad input)

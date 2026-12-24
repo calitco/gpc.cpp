@@ -32,7 +32,7 @@ struct AuthServerConfig {
 };
 
 struct AuthServerResult {
-    enum class Status { Visited, Timeout, RequestLimit, Error };
+    enum class Status { Visited, Timeout, RequestLimit, Error, Cancelled };
     Status status = Status::Error;
     std::string reason;
 };
@@ -49,8 +49,8 @@ class AuthServer {
     // Full one-shot URL: http://<bind>:<port>/<token>
     std::string url() const;
 
-    // Block until the one-shot URL is visited, the deadline elapses, or the
-    // request cap is hit.
+    // Block until the one-shot URL is visited, the deadline elapses, the
+    // request cap is hit, or stop() is called.
     AuthServerResult wait_for_visit();
 
     void stop();

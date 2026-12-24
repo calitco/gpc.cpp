@@ -105,11 +105,12 @@ TEST(http, post_sends_body_and_content_type) {
         // Read headers + exactly Content-Length body bytes (NOT until EOF: the
         // client keeps the connection open while waiting for the response).
         gp::net::ParsedRequest req;
-        if (!gp::net::parse_request_head(cfd, req, 8192))
+        const auto deadline = gp::net::Clock::now() + std::chrono::seconds(5);
+        if (!gp::net::parse_request_head(cfd, req, 8192, deadline))
             return;
         std::string body;
         if (req.content_length > 0)
-            gp::net::read_body(cfd, body, req.content_length, req.extra);
+            gp::net::read_body(cfd, body, req.content_length, req.extra, deadline);
         std::string resp = "HTTP/1.1 200 OK\r\nContent-Length: " + std::to_string(body.size()) +
                            "\r\n" + "Connection: close\r\n\r\n" + body;
         gp::net::send_all(cfd, resp.data(), resp.size());

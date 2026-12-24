@@ -101,8 +101,9 @@ implemented as part of this core:
   tag` (ChaCha20-Poly1305, key from `ServiceKey`). Replies are sealed the
   same way with a fresh random nonce. A message that fails authentication
   ends the session with no reply (fail closed).
-- Caps: concurrent connections, per-connection lifetime (SO_RCVTIMEO), max
-  message size (oversized → Close frame + disconnect), 16 MiB frame cap.
+- Caps: concurrent connections, an absolute per-connection lifetime, max
+  message size (enforced while frames are reassembled; oversized → Close 1009
+  + disconnect), 16 MiB frame cap.
 - `<dir>/gpservice.lock` holds `pid:port`, written 0600 with post-write mode
   verification (L-2) and removed on clean shutdown.
 

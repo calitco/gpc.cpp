@@ -3,6 +3,9 @@
 #include <gp/auth_server.h>
 #include <gp/security_options.h>
 
+#include <future>
+#include <thread>
+
 #include "net_test_util.h"
 #include "test_framework.h"
 
@@ -133,6 +136,32 @@ TEST(authserver, request_cap_stops_the_loop) {
     }
     AuthServerResult r = s.wait_for_visit();
     CHECK(r.status == AuthServerResult::Status::RequestLimit);
+}
+
+TEST(authserver, stop_wakes_a_blocked_waiter) {
+    SecurityOptions o;
+    AuthServer s(o);
+    CHECK(s.start(AuthServerConfig{}));
+    auto waiter = std::async(std::launch::async, [&] { return s.wait_for_visit(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    s.stop();
+    REQUIRE(waiter.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    CHECK(waiter.get().status == AuthServerResult::Status::Cancelled);
+}
+
+TEST(authserver, slow_client_does_not_block_the_real_visit) {
+    SecurityOptions o;
+    AuthServer s(o);
+    CHECK(s.start(AuthServerConfig{}));
+    int slow = testnet::connect_tcp("127.0.0.1", s.port());
+    REQUIRE(slow >= 0);
+    ::send(slow, "G", 1, MSG_NOSIGNAL);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::string raw = testnet::http_roundtrip("127.0.0.1", s.port(), "GET", "/" + s.token());
+    CHECK(testnet::status_of(raw).find("200") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    CHECK(s.wait_for_visit().status == AuthServerResult::Status::Visited);
+    ::close(slow);
 }
 
 int main() {

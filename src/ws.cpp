@@ -112,6 +112,22 @@ bool decode_frame(const unsigned char* buf, size_t len, Frame* out, size_t* cons
     return true;
 }
 
+bool declared_payload_length(const unsigned char* buf, size_t len, uint64_t* out) {
+    if (len < 2)
+        return false;
+    uint64_t n = buf[1] & 0x7F;
+    const size_t extra = (n == 126) ? 2 : (n == 127) ? 8 : 0;
+    if (len < 2 + extra)
+        return false;
+    if (extra != 0) {
+        n = 0;
+        for (size_t i = 0; i < extra; ++i)
+            n = (n << 8) | buf[2 + i];
+    }
+    *out = n;
+    return true;
+}
+
 long long frame_size(const unsigned char* buf, size_t len) {
     if (len < 2)
         return -1;

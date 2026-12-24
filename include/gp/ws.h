@@ -39,6 +39,10 @@ std::string encode_frame(Opcode op, const unsigned char* data, size_t len, bool 
 // control frames longer than 125 bytes, or malformed length forms.
 bool decode_frame(const unsigned char* buf, size_t len, Frame* out, size_t* consumed);
 
+// Payload length declared by the frame header at buf, as soon as the length
+// field has arrived (before the payload has). False while more bytes are needed.
+bool declared_payload_length(const unsigned char* buf, size_t len, uint64_t* out);
+
 // Total byte size (header + payload) of the frame starting at buf:
 //   > 0  complete frame size
 //   -1   header valid but more bytes are needed (truncated)

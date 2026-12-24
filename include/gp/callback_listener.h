@@ -6,12 +6,15 @@
 //    are rejected (no more unauthenticated local session injection);
 //  - hard payload size cap (413 + close on overflow, no unbounded read);
 //  - overall deadline so a silent connection cannot hang auth forever;
-//  - port file written 0600 (was fine before, kept and asserted in tests).
+//  - port file written 0600, under a random name, and removed afterwards;
+//  - connections are handled concurrently, each with an absolute deadline, so
+//    a slow client cannot block the real callback.
 #pragma once
 
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "gp/security_options.h"
@@ -25,7 +28,8 @@ struct CallbackResult {
         TooLarge,          // payload exceeded the cap — connection rejected
         Timeout,           // deadline reached with no valid delivery
         AlreadyDelivered,  // wait called after the one-shot was consumed
-        Error,             // socket/IO error
+        Error,             // socket/IO error, or not started
+        Cancelled,         // stop() was called before a delivery
     };
     Status status = Status::Error;
     std::string payload;  // only set when Delivered
@@ -46,11 +50,16 @@ class CallbackListener {
     std::string url_path() const;
     const std::string& port_file() const;
 
-    // Block until a valid delivery, timeout, or rejection. One-shot: after a
-    // Delivered result the listener is closed and further calls return
-    // AlreadyDelivered.
+    // Block until a valid delivery, the deadline, or stop(). A request without
+    // a payload does not consume the one-shot. After a Delivered result the
+    // listener is closed and further calls return AlreadyDelivered.
     CallbackResult wait_for_callback();
+    // Same, but give up after `max_wait` and return nullopt (the callback stays
+    // pending), so a caller can watch for interrupts.
+    std::optional<CallbackResult> wait_for_callback(std::chrono::milliseconds max_wait);
 
+    // Close the listener, remove the port file and wake waiters. Single use:
+    // a stopped listener cannot be started again.
     void stop();
 
    private:
