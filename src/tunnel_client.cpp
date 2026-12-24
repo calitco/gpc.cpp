@@ -58,7 +58,11 @@ bool validate_tunnel_config(const TunnelConfig& cfg, std::string* err) {
     std::string scheme, host;
     if (!split_url(cfg.endpoint_url, scheme, host))
         return fail("tunnel endpoint URL is malformed (expected scheme://host...)");
-    if (cfg.endpoint_url.find('@') != std::string::npos)
+    // Userinfo lives in the authority; '@' in a path or query is ordinary data.
+    const size_t authority = cfg.endpoint_url.find("://") + 3;
+    const size_t authority_end = cfg.endpoint_url.find_first_of("/?#", authority);
+    if (cfg.endpoint_url.substr(authority, authority_end - authority).find('@') !=
+        std::string::npos)
         return fail("tunnel endpoint URL must not embed credentials");
 
     if (scheme == "https") {
