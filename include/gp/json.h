@@ -8,7 +8,6 @@
 
 #include <cstddef>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace gp::json {
@@ -23,13 +22,21 @@ class Value {
     std::string str;
     std::vector<Value> arr;
     // Insertion order preserved; duplicate keys: last one wins on find().
-    std::vector<std::pair<std::string, Value>> obj;
+    // Member is defined after Value: a std::pair member would need Value to be
+    // complete inside its own definition, which clang rejects.
+    struct Member;
+    std::vector<Member> obj;
 
     const Value* find(const std::string& key) const;
     const char* as_string() const { return kind == Kind::String ? str.c_str() : nullptr; }
     double as_number() const { return kind == Kind::Number ? num : 0.0; }
     bool as_bool() const { return kind == Kind::Bool && b; }
     bool is_null() const { return kind == Kind::Null; }
+};
+
+struct Value::Member {
+    std::string first;  // key
+    Value second;       // value
 };
 
 // Parse `doc` into *out. Fails (returns false, sets *err) on any grammar
