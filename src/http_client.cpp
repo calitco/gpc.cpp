@@ -139,9 +139,12 @@ CURLcode configure_ssl_ctx(CURL*, void* ssl_ctx, void* arg) {
 // be applied, so that the request fails instead of running unprotected.
 bool configure(CURL* c, const SecurityOptions& opts) {
     // Mandatory timeouts (M-2): connect + total.
+    // The options are in seconds; the duration type does the unit conversion.
+    using std::chrono::milliseconds;
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS,
-                     static_cast<long>(opts.http_connect_timeout.count()));
-    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, static_cast<long>(opts.http_total_timeout.count()));
+                     static_cast<long>(milliseconds(opts.http_connect_timeout).count()));
+    curl_easy_setopt(c, CURLOPT_TIMEOUT_MS,
+                     static_cast<long>(milliseconds(opts.http_total_timeout).count()));
     // Redirects: follow a bounded number; only http/https protocols.
     curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
     curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
