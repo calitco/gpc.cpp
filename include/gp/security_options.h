@@ -73,6 +73,9 @@ struct SecurityOptions {
     // Parse a subset of CLI switches into options. Unknown args are ignored so
     // callers can mix in their own flags. Returns false on malformed values.
     static bool from_args(int argc, char** argv, SecurityOptions& out, std::string* err = nullptr);
+    // Number of values a switch parsed by from_args takes (0 or 1), or -1 when
+    // `arg` is not one of them. Lets a caller reject arguments nobody handles.
+    static int switch_arity(const std::string& arg);
 
     // Human-readable summary of every non-default (lenient) setting. Used to
     // log exactly which security guarantees were weakened and how.

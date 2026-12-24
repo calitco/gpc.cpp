@@ -131,7 +131,7 @@ class ClientFlow {
 
 // CLI parsing for apps/gpclient. Also consumes the shared SecurityOptions
 // switches (--ignore-tls-errors, --pin-cert, ...). Returns false on malformed
-// or contradictory values; unknown arguments are ignored (as in from_args).
+// or contradictory values, and on unknown arguments.
 bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* err = nullptr);
 
 }  // namespace gp::client

@@ -86,6 +86,20 @@ TEST(options, unknown_flags_are_ignored) {
     CHECK(!o.allow_insecure_tls);
 }
 
+TEST(options, limits_cannot_be_disabled) {
+    for (const char* flag : {"--http-connect-timeout-s", "--http-total-timeout-s",
+                             "--callback-timeout-ms", "--max-http-response",
+                             "--max-callback-payload"}) {
+        for (const char* bad : {"0", "-1", "+1", " 1", "18446744073709551615", "1s", ""}) {
+            const char* argv[] = {"x", flag, bad};
+            gp::SecurityOptions o;
+            std::string err;
+            CHECK(!gp::SecurityOptions::from_args(3, const_cast<char**>(argv), o, &err));
+            CHECK(err.find(flag) != std::string::npos);
+        }
+    }
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }

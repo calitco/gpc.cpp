@@ -1,5 +1,6 @@
 #include "gp/security_options.h"
 
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -7,29 +8,43 @@
 namespace gp {
 
 namespace {
-bool parse_size(const char* s, std::size_t& out) {
-    if (!s || !*s)
+constexpr unsigned long long kMaxBytes = 1ull << 30;      // 1 GiB
+constexpr unsigned long long kMaxSeconds = 24 * 60 * 60;  // one day
+
+// A positive decimal integer no larger than `max`. Signs and spaces are
+// refused (strtoull would wrap "-1" around), and so is 0: libcurl reads it as
+// "no timeout", and the limits are not optional.
+bool parse_bounded(const char* s, unsigned long long max, unsigned long long& out) {
+    if (!s || *s < '0' || *s > '9')
         return false;
     errno = 0;
     char* end = nullptr;
     unsigned long long v = std::strtoull(s, &end, 10);
-    if (errno != 0 || end == s || *end != '\0')
+    if (errno != 0 || *end != '\0' || v == 0 || v > max)
+        return false;
+    out = v;
+    return true;
+}
+
+bool parse_size(const char* s, std::size_t& out) {
+    unsigned long long v = 0;
+    if (!parse_bounded(s, kMaxBytes, v))
         return false;
     out = static_cast<std::size_t>(v);
     return true;
 }
 
 bool parse_ms(const char* s, std::chrono::milliseconds& out) {
-    std::size_t v = 0;
-    if (!parse_size(s, v))
+    unsigned long long v = 0;
+    if (!parse_bounded(s, kMaxSeconds * 1000, v))
         return false;
     out = std::chrono::milliseconds(v);
     return true;
 }
 
 bool parse_seconds(const char* s, std::chrono::seconds& out) {
-    std::size_t v = 0;
-    if (!parse_size(s, v))
+    unsigned long long v = 0;
+    if (!parse_bounded(s, kMaxSeconds, v))
         return false;
     out = std::chrono::seconds(v);
     return true;
@@ -117,6 +132,22 @@ bool SecurityOptions::from_args(int argc, char** argv, SecurityOptions& out, std
         // Unknown arguments are intentionally ignored (callers own their flags).
     }
     return true;
+}
+
+int SecurityOptions::switch_arity(const std::string& arg) {
+    for (const char* flag : {"--ignore-tls-errors", "--check-crl", "--allow-remote-callback",
+                             "--allow-insecure-key-file"}) {
+        if (arg == flag)
+            return 0;
+    }
+    for (const char* option :
+         {"--pin-cert", "--ca-bundle", "--crl-bundle", "--max-callback-payload",
+          "--callback-timeout-ms", "--allow-redirect-host", "--http-connect-timeout-s",
+          "--http-total-timeout-s", "--max-http-response"}) {
+        if (arg == option)
+            return 1;
+    }
+    return -1;
 }
 
 std::vector<std::string> SecurityOptions::describe_policy() const {
