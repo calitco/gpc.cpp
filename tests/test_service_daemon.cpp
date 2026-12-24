@@ -37,7 +37,8 @@ int connect_to(int port) {
         ::close(fd);
         return -1;
     }
-    gp::net::set_recv_timeout(fd, 5000);  // tests must never hang
+    const timeval tv{5, 0};  // tests must never hang
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     if (::connect(fd, reinterpret_cast<sockaddr*>(&sa), sizeof(sa)) != 0) {
         ::close(fd);
         return -1;
@@ -416,6 +417,119 @@ TEST(service, ws_upgrade_requires_headers) {
     std::string head, body;
     CHECK(read_response(fd, &head, &body));
     CHECK(head.rfind("HTTP/1.1 400", 0) == 0);
+
+    ::close(fd);
+    d->stop();
+    ::rmdir(dir.c_str());
+}
+
+// An unauthenticated client must not be able to make the daemon buffer more
+// than one message by fragmenting it.
+TEST(service, fragmented_flood_is_cut_off_at_the_message_limit) {
+    const std::string dir = make_dir();
+    REQUIRE(!dir.empty());
+    DaemonConfig cfg = make_cfg(dir);
+    cfg.max_message_bytes = 64 * 1024;
+    auto d = ServiceDaemon::start(cfg);
+    REQUIRE(d != nullptr);
+
+    int fd = connect_to(d->port());
+    REQUIRE(fd >= 0);
+    std::string accept;
+    CHECK(ws_handshake(fd, "dGhlIHNhbXBsZSBub25jZQ==", &accept));
+
+    const std::string chunk(32 * 1024, 'x');
+    for (int i = 0; i < 3; ++i) {  // 96 KiB > 64 KiB + nonce + tag, never FIN
+        std::string frame = gp::ws::encode_frame(
+            i == 0 ? gp::ws::Opcode::kBinary : gp::ws::Opcode::kContinuation,
+            reinterpret_cast<const unsigned char*>(chunk.data()), chunk.size(), true);
+        frame[0] = static_cast<char>(frame[0] & 0x7f);  // clear FIN
+        gp::net::send_all(fd, frame.data(), frame.size());
+    }
+    gp::ws::Frame f;
+    CHECK(ws_recv_frame(fd, &f));
+    CHECK(f.opcode == gp::ws::Opcode::kClose);
+    REQUIRE(f.payload.size() >= 2);
+    CHECK_EQ((f.payload[0] << 8) | f.payload[1], 1009);  // message too big
+
+    ::close(fd);
+    d->stop();
+    ::rmdir(dir.c_str());
+}
+
+TEST(service, finished_connection_threads_are_reaped) {
+    gp::net::ConnectionSet set(4);
+    for (int i = 0; i < 50; ++i) {
+        int fds[2];
+        REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0);
+        CHECK(set.spawn(fds[0], [](int fd) { gp::net::send_all(fd, "x", 1); }));
+        char c;
+        while (::recv(fds[1], &c, 1, 0) > 0) {
+        }  // EOF: the handler returned and its fd is closed
+        ::close(fds[1]);
+        CHECK(set.size() <= 2);
+    }
+}
+
+TEST(service, lifetime_is_absolute_even_for_a_trickling_client) {
+    const std::string dir = make_dir();
+    REQUIRE(!dir.empty());
+    DaemonConfig cfg = make_cfg(dir);
+    cfg.conn_lifetime_ms = 500;
+    auto d = ServiceDaemon::start(cfg);
+    REQUIRE(d != nullptr);
+
+    int fd = connect_to(d->port());
+    REQUIRE(fd >= 0);
+    bool closed = false;
+    for (int i = 0; i < 20 && !closed; ++i) {  // one byte every 150 ms for 3 s
+        ::send(fd, "G", 1, MSG_NOSIGNAL);
+        ::usleep(150 * 1000);
+        char c;
+        closed = ::recv(fd, &c, 1, MSG_DONTWAIT) == 0;
+    }
+    CHECK(closed);
+
+    ::close(fd);
+    d->stop();
+    ::rmdir(dir.c_str());
+}
+
+TEST(service, stop_does_not_wait_for_idle_connections) {
+    const std::string dir = make_dir();
+    REQUIRE(!dir.empty());
+    DaemonConfig cfg = make_cfg(dir);
+    cfg.conn_lifetime_ms = 60000;
+    auto d = ServiceDaemon::start(cfg);
+    REQUIRE(d != nullptr);
+    int fd = connect_to(d->port());
+    REQUIRE(fd >= 0);
+    ::usleep(300 * 1000);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    d->stop();
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+
+    ::close(fd);
+    ::rmdir(dir.c_str());
+}
+
+TEST(service, upgrade_header_value_is_case_insensitive) {
+    const std::string dir = make_dir();
+    REQUIRE(!dir.empty());
+    DaemonConfig cfg = make_cfg(dir);
+    auto d = ServiceDaemon::start(cfg);
+    REQUIRE(d != nullptr);
+
+    int fd = connect_to(d->port());
+    REQUIRE(fd >= 0);
+    const std::string req =
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: WebSocket\r\nConnection: Upgrade\r\n"
+        "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n";
+    gp::net::send_all(fd, req.data(), req.size());
+    std::string head, body;
+    CHECK(read_response(fd, &head, &body));
+    CHECK(head.rfind("HTTP/1.1 101", 0) == 0);
 
     ::close(fd);
     d->stop();

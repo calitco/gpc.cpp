@@ -2,9 +2,108 @@
 
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <climits>
+#include <system_error>
+
 namespace gp::net {
 
-bool parse_request_head(int fd, ParsedRequest& out, std::size_t header_limit) {
+bool ConnectionSet::spawn(int fd, std::function<void(int)> handler, Deadline expires) {
+    std::lock_guard<std::mutex> lk(mu_);
+    // Join handlers that have finished; a done handler no longer takes mu_.
+    for (auto it = conns_.begin(); it != conns_.end();) {
+        if (it->done) {
+            it->thread.join();
+            it = conns_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (active_ >= max_active_) {
+        ::close(fd);
+        return false;
+    }
+    conns_.emplace_back();
+    Conn* conn = &conns_.back();  // std::list: the address is stable
+    conn->fd = fd;
+    conn->expires = expires;
+    try {
+        conn->thread = std::thread([this, conn, handler = std::move(handler)] {
+            handler(conn->fd);
+            std::lock_guard<std::mutex> done_lk(mu_);
+            ::close(conn->fd);
+            conn->done = true;
+            --active_;
+        });
+    } catch (const std::system_error&) {
+        ::close(fd);
+        conns_.pop_back();
+        return false;
+    }
+    ++active_;
+    return true;
+}
+
+void ConnectionSet::expire(Deadline now) {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (auto& c : conns_) {
+        if (!c.done && now >= c.expires) {
+            ::shutdown(c.fd, SHUT_RDWR);
+            c.expires = Deadline::max();  // once is enough
+        }
+    }
+}
+
+void ConnectionSet::join_all() {
+    std::list<Conn> finished;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        finished.splice(finished.end(), conns_);
+    }
+    for (auto& c : finished) {
+        if (c.thread.joinable())
+            c.thread.join();
+    }
+}
+
+void ConnectionSet::close_all() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (auto& c : conns_) {
+            if (!c.done)
+                ::shutdown(c.fd, SHUT_RDWR);  // wakes poll()/recv()/send()
+        }
+    }
+    join_all();
+}
+
+std::size_t ConnectionSet::size() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return conns_.size();
+}
+
+ssize_t recv_before(int fd, void* buf, std::size_t len, Deadline deadline) {
+    for (;;) {
+        const auto left =
+            std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        if (left <= 0)
+            return -1;
+        pollfd pfd{fd, POLLIN, 0};
+        const int pr = ::poll(&pfd, 1, static_cast<int>(std::min<long long>(left, INT_MAX)));
+        if (pr < 0 && errno != EINTR)
+            return -1;
+        if (pr <= 0)
+            continue;  // timed out or interrupted: re-check the deadline
+        const ssize_t n = ::recv(fd, buf, len, MSG_DONTWAIT);
+        if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+            continue;
+        return n;
+    }
+}
+
+bool parse_request_head(int fd, ParsedRequest& out, std::size_t header_limit, Deadline deadline) {
     std::string buf;
     buf.reserve(1024);
     char tmp[512];
@@ -12,9 +111,9 @@ bool parse_request_head(int fd, ParsedRequest& out, std::size_t header_limit) {
     while (buf.find("\r\n\r\n") == std::string::npos) {
         if (buf.size() > header_limit)
             return false;  // oversized headers
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = recv_before(fd, tmp, sizeof(tmp), deadline);
         if (n <= 0)
-            return false;  // timeout or closed
+            return false;  // deadline or closed
         buf.append(tmp, static_cast<std::size_t>(n));
     }
 
@@ -75,13 +174,14 @@ bool parse_request_head(int fd, ParsedRequest& out, std::size_t header_limit) {
     return true;
 }
 
-bool read_body(int fd, std::string& body, std::size_t limit, const std::string& extra) {
+bool read_body(int fd, std::string& body, std::size_t limit, const std::string& extra,
+               Deadline deadline) {
     body = extra;  // consume bytes already pulled from the socket
     if (body.size() > limit)
         return false;  // more data than declared: reject
     char tmp[4096];
     while (body.size() < limit) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
+        ssize_t n = recv_before(fd, tmp, sizeof(tmp), deadline);
         if (n <= 0)
             return false;
         body.append(tmp, static_cast<std::size_t>(n));

@@ -5,6 +5,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <future>
+#include <thread>
+
 #include "net_test_util.h"
 #include "test_framework.h"
 
@@ -108,16 +111,80 @@ TEST(callback, one_shot_is_consumed) {
     CHECK(r2.status == CallbackResult::Status::AlreadyDelivered);
 }
 
-TEST(callback, get_without_body_delivers_empty_payload) {
+// A clicked link or a browser prefetch must not use up the one-shot.
+TEST(callback, request_without_payload_does_not_consume_the_one_shot) {
     SecurityOptions o;
     o.callback_timeout = std::chrono::seconds(10);
     CallbackListener l(o);
     CHECK(l.start());
-    std::string raw = testnet::http_roundtrip("127.0.0.1", l.port(), "GET", l.url_path());
-    CHECK(testnet::status_of(raw).find("200") != std::string::npos);
+    for (const char* method : {"GET", "POST"}) {
+        std::string raw = testnet::http_roundtrip("127.0.0.1", l.port(), method, l.url_path());
+        CHECK(testnet::status_of(raw).find("405") != std::string::npos);
+    }
+    testnet::http_roundtrip("127.0.0.1", l.port(), "POST", l.url_path(), "payload");
     CallbackResult r = l.wait_for_callback();
     CHECK(r.status == CallbackResult::Status::Delivered);
-    CHECK(r.payload.empty());
+    CHECK_EQ(r.payload, std::string("payload"));
+}
+
+TEST(callback, trickling_client_does_not_block_delivery_or_deadline) {
+    SecurityOptions o;
+    o.callback_timeout = std::chrono::seconds(2);
+    CallbackListener l(o);
+    CHECK(l.start());
+    int slow = testnet::connect_tcp("127.0.0.1", l.port());
+    REQUIRE(slow >= 0);
+    ::send(slow, "G", 1, MSG_NOSIGNAL);
+    // The real callback is answered while the slow client is still connected.
+    std::string raw =
+        testnet::http_roundtrip("127.0.0.1", l.port(), "POST", l.url_path(), "payload");
+    CHECK(testnet::status_of(raw).find("200") != std::string::npos);
+    CHECK(l.wait_for_callback().status == CallbackResult::Status::Delivered);
+    ::close(slow);
+
+    CallbackListener l2(o);
+    CHECK(l2.start());
+    slow = testnet::connect_tcp("127.0.0.1", l2.port());
+    REQUIRE(slow >= 0);
+    const auto t0 = std::chrono::steady_clock::now();
+    std::optional<CallbackResult> r;
+    while (!r && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(6)) {
+        ::send(slow, "G", 1, MSG_NOSIGNAL);
+        r = l2.wait_for_callback(std::chrono::milliseconds(300));
+    }
+    ::close(slow);
+    REQUIRE(r.has_value());
+    CHECK(r->status == CallbackResult::Status::Timeout);
+}
+
+TEST(callback, stop_wakes_a_blocked_waiter) {
+    SecurityOptions o;
+    CallbackListener l(o);
+    CHECK(l.start());
+    auto waiter = std::async(std::launch::async, [&] { return l.wait_for_callback(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    l.stop();
+    REQUIRE(waiter.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    CHECK(waiter.get().status == CallbackResult::Status::Cancelled);
+}
+
+TEST(callback, wait_without_start_returns_an_error) {
+    SecurityOptions o;
+    CallbackListener l(o);
+    CHECK(l.wait_for_callback().status == CallbackResult::Status::Error);
+}
+
+TEST(callback, port_file_is_removed_and_does_not_leak_the_token) {
+    SecurityOptions o;
+    std::string path;
+    {
+        CallbackListener l(o);
+        CHECK(l.start());
+        path = l.port_file();
+        CHECK(path.find(l.token().substr(0, 8)) == std::string::npos);
+        CHECK(::access(path.c_str(), F_OK) == 0);
+    }
+    CHECK(::access(path.c_str(), F_OK) != 0);
 }
 
 int main() {

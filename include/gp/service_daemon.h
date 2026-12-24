@@ -10,7 +10,10 @@
 //  - concurrent-connection cap and per-connection lifetime cap (slowloris /
 //    resource-exhaustion protection, same pattern as AuthServer);
 //  - every WS message is authenticated+encrypted; malformed or failed-decrypt
-//    input ends the session with a Close frame, never a crash.
+//    input ends the session, never a crash;
+//  - the message size limit applies while frames are being reassembled, so an
+//    unauthenticated client cannot make the daemon buffer more than one
+//    message.
 //
 // Out of scope (as in the C++ core): the actual GUI install action and the
 // tunnel data plane. The daemon acknowledges those commands but performs no
@@ -18,15 +21,15 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <memory>
-#include <mutex>
 #include <string>
 #include <thread>
-#include <vector>
 
 #include "gp/service_key.h"
 
 namespace gp::net {
+class ConnectionSet;
 class TcpListener;
 }  // namespace gp::net
 
@@ -38,7 +41,7 @@ struct DaemonConfig {
     ServiceKey key{};                    // AEAD key: generate() or permission-checked load
     size_t max_message_bytes = 1 << 20;  // per decrypted WS message
     int max_connections = 8;             // concurrent connection cap
-    int conn_lifetime_ms = 300000;       // per-connection lifetime cap
+    int conn_lifetime_ms = 300000;       // absolute per-connection lifetime
 };
 
 class ServiceDaemon {
@@ -51,8 +54,8 @@ class ServiceDaemon {
     ServiceDaemon(const ServiceDaemon&) = delete;
     ServiceDaemon& operator=(const ServiceDaemon&) = delete;
 
-    // Idempotent: stop accepting, wait for in-flight connections (bounded by
-    // their lifetime cap), remove the lock file.
+    // Idempotent: stop accepting, shut down open connections, remove the lock
+    // file.
     void stop();
 
     int port() const { return port_; }
@@ -61,8 +64,8 @@ class ServiceDaemon {
    private:
     ServiceDaemon();
     void accept_loop();
-    void handle_conn(int fd);
-    bool ws_session(int fd, const std::string& ws_key);
+    void handle_conn(int fd, std::chrono::steady_clock::time_point deadline);
+    bool ws_session(int fd, std::chrono::steady_clock::time_point deadline);
     // Dispatch one decrypted JSON command; returns the JSON reply.
     std::string dispatch(const std::string& plaintext) const;
 
@@ -74,10 +77,8 @@ class ServiceDaemon {
     // the type is complete.
     std::unique_ptr<gp::net::TcpListener> listener_;
     std::atomic<bool> stopping_{false};
-    std::atomic<int> active_{0};
     std::thread acceptor_;
-    std::mutex threads_mu_;
-    std::vector<std::unique_ptr<std::thread>> handlers_;
+    std::unique_ptr<gp::net::ConnectionSet> connections_;
 };
 
 }  // namespace gp::service

@@ -2,6 +2,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -16,9 +17,15 @@
 
 namespace gp::auth {
 
+namespace {
+// Each connection gets this long for its whole request, however it paces it.
+constexpr std::chrono::seconds kConnectionDeadline{5};
+constexpr std::size_t kMaxConnections = 16;
+}  // namespace
+
 struct AuthServer::Impl {
     const SecurityOptions& opts;
-    net::TcpListener listener;
+    net::TcpListener listener;  // used only by the worker while it runs
     std::string token;
     uint16_t port = 0;
     std::string bind_address;
@@ -26,24 +33,41 @@ struct AuthServer::Impl {
     bool started = false;
     std::atomic<bool> stopped{false};
     std::thread worker;
-    std::mutex m;
+    std::mutex stop_mu;  // serializes stop() callers
+    std::mutex m;        // guards the fields below
     std::condition_variable cv;
-    bool done = false;
+    bool claimed = false;  // a visit, a limit or stop() owns the one-shot
+    bool done = false;     // result is published
     AuthServerResult result;
 
     explicit Impl(const SecurityOptions& o) : opts(o) {}
 
-    void finish(AuthServerResult r) {
-        GP_TRACE("auth-server: ", r.reason);  // reasons are log-safe (no tokens)
+    // Claim the one-shot. Exactly one caller wins.
+    bool claim() {
+        std::lock_guard<std::mutex> lk(m);
+        if (claimed)
+            return false;
+        claimed = true;
+        return true;
+    }
+
+    void publish(AuthServerResult::Status status, std::string reason) {
+        GP_TRACE("auth-server: ", reason);  // reasons are log-safe (no tokens)
         {
             std::lock_guard<std::mutex> lk(m);
-            result = std::move(r);
+            result.status = status;
+            result.reason = std::move(reason);
             done = true;
         }
         cv.notify_all();
-        stopped.store(true);
-        listener.close_fd();
     }
+
+    bool finished() {
+        std::lock_guard<std::mutex> lk(m);
+        return done;
+    }
+
+    void handle(int fd, net::Deadline deadline);
 };
 
 AuthServer::AuthServer(const SecurityOptions& opts) : impl_(std::make_unique<Impl>(opts)) {}
@@ -113,88 +137,76 @@ bool AuthServer::start(const AuthServerConfig& cfg, std::string* err) {
     return true;
 }
 
-void AuthServer::worker_loop() {
-    auto& im = *impl_;
-    auto deadline = std::chrono::steady_clock::now() + im.opts.auth_server_timeout;
-    const std::string want_path = "/" + im.token;
-    std::size_t total_requests = 0;
+void AuthServer::Impl::handle(int fd, net::Deadline deadline) {
+    net::set_send_timeout(fd, 5000);
+    net::ParsedRequest req;
+    if (!net::parse_request_head(fd, req, 8192, deadline))
+        return;
 
-    while (!im.stopped.load()) {
-        if (total_requests >= im.opts.max_auth_server_requests) {
-            AuthServerResult r;
-            r.status = AuthServerResult::Status::RequestLimit;
-            r.reason = "request cap reached without a valid visit";
-            im.finish(std::move(r));
-            return;
-        }
-        auto now = std::chrono::steady_clock::now();
-        if (now >= deadline) {
-            AuthServerResult r;
-            r.status = AuthServerResult::Status::Timeout;
-            r.reason = "deadline reached (" + std::to_string(total_requests) + " request(s) seen)";
-            im.finish(std::move(r));
-            return;
-        }
-        // Accept in short slices: closing the listener fd does not interrupt a
-        // blocking poll(), so stop() would otherwise wait for the full remaining
-        // timeout before the worker notices. 100ms keeps shutdown prompt without
-        // spinning.
-        int cfd = -1;
-        while (!im.stopped.load()) {
-            auto now2 = std::chrono::steady_clock::now();
-            if (now2 >= deadline)
-                break;
-            int remaining_ms = static_cast<int>(
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now2).count());
-            int slice_ms = remaining_ms < 100 ? remaining_ms : 100;
-            cfd = im.listener.accept_with_timeout(slice_ms);
-            if (cfd >= 0)
-                break;
-        }
-        if (im.stopped.load())
-            return;
-        if (cfd < 0)
-            continue;  // deadline reached: top-of-loop check reports it
-        net::set_recv_timeout(cfd, 5000);
-
-        net::ParsedRequest req;
-        if (!net::parse_request_head(cfd, req, 8192)) {
-            ::close(cfd);
-            ++total_requests;
-            continue;
-        }
-        ++total_requests;
-
-        const bool path_ok = req.path.size() == want_path.size() &&
-                             rand::constant_time_equals(req.path.data(), req.path.size(),
-                                                        want_path.data(), want_path.size());
-        if (!path_ok || (req.method != "GET" && req.method != "HEAD")) {
-            net::send_response(cfd, "404 Not Found", "not found");
-            ::close(cfd);
-            continue;  // uniform 404: no token oracle
-        }
-
-        if (req.content_length > 65536) {
-            net::send_response(cfd, "413 Payload Too Large", "too large");
-            ::close(cfd);
-            continue;
-        }
-
-        // Valid visit: consume the one-shot.
-        if (im.cfg.redirect_url.has_value()) {
-            net::send_response_ext(cfd, "302 Found", "", "text/plain",
-                                   {"Location: " + *im.cfg.redirect_url});
-        } else {
-            const std::string page = render_page(im.cfg);
-            net::send_response(cfd, "200 OK", page, "text/html; charset=utf-8");
-        }
-        ::close(cfd);
-        AuthServerResult r;
-        r.status = AuthServerResult::Status::Visited;
-        r.reason = "one-shot URL visited";
-        im.finish(std::move(r));
+    const std::string want_path = "/" + token;
+    const bool path_ok = req.path.size() == want_path.size() &&
+                         rand::constant_time_equals(req.path.data(), req.path.size(),
+                                                    want_path.data(), want_path.size());
+    if (!path_ok || (req.method != "GET" && req.method != "HEAD")) {
+        net::send_response(fd, "404 Not Found", "not found");  // uniform: no token oracle
         return;
     }
+    if (req.content_length > 65536) {
+        net::send_response(fd, "413 Payload Too Large", "too large");
+        return;
+    }
+    if (!claim()) {
+        net::send_response(fd, "404 Not Found", "not found");
+        return;
+    }
+    // Valid visit: consume the one-shot.
+    if (cfg.redirect_url.has_value()) {
+        net::send_response_ext(fd, "302 Found", "", "text/plain",
+                               {"Location: " + *cfg.redirect_url});
+    } else {
+        net::send_response(fd, "200 OK", render_page(cfg), "text/html; charset=utf-8");
+    }
+    publish(AuthServerResult::Status::Visited, "one-shot URL visited");
+}
+
+void AuthServer::worker_loop() {
+    auto& im = *impl_;
+    const auto deadline = net::Clock::now() + im.opts.auth_server_timeout;
+    net::ConnectionSet connections(kMaxConnections);
+    std::size_t total_requests = 0;
+
+    while (!im.stopped.load() && !im.finished()) {
+        if (total_requests >= im.opts.max_auth_server_requests) {
+            connections.join_all();  // one of them may be the valid visit
+            if (im.claim()) {
+                im.publish(AuthServerResult::Status::RequestLimit,
+                           "request cap reached without a valid visit");
+            }
+            break;
+        }
+        const auto now = net::Clock::now();
+        if (now >= deadline) {
+            if (im.claim()) {
+                im.publish(AuthServerResult::Status::Timeout,
+                           "deadline reached (" + std::to_string(total_requests) +
+                               " request(s) seen)");
+            }
+            break;
+        }
+        // Accept in short slices so stop() and the deadline are noticed.
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
+        const int cfd = im.listener.accept_with_timeout(
+            static_cast<int>(std::min<long long>(left, 100)));
+        if (cfd < 0)
+            continue;
+        ++total_requests;
+        const auto conn_deadline = std::min(net::Clock::now() + kConnectionDeadline, deadline);
+        connections.spawn(cfd, [&im, conn_deadline](int fd) { im.handle(fd, conn_deadline); });
+    }
+    if (!im.stopped.load() && !im.finished())
+        connections.join_all();  // let the visit in progress finish
+    im.listener.close_fd();
+    connections.close_all();
 }
 
 uint16_t AuthServer::port() const {
@@ -222,12 +234,16 @@ AuthServerResult AuthServer::wait_for_visit() {
 
 void AuthServer::stop() {
     auto& im = *impl_;
+    std::lock_guard<std::mutex> stop_lk(im.stop_mu);
     if (!im.started)
         return;
     im.stopped.store(true);
-    im.listener.close_fd();
     if (im.worker.joinable())
         im.worker.join();
+    im.listener.close_fd();
+    // Wake anyone still waiting.
+    if (im.claim())
+        im.publish(AuthServerResult::Status::Cancelled, "cancelled by stop()");
     GP_TRACE("auth-server: stopped");
 }
 
