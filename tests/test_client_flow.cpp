@@ -7,6 +7,8 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+
+#include <csignal>
 #include <unistd.h>
 
 #include <atomic>
@@ -120,7 +122,7 @@ struct GatewayFixture {
     std::mutex mu;
     int total_requests = 0;
     int login_posts = 0;
-    int tunnel_posts = 0;  // first POST /tunnel/start = connect, rest = extend
+    int tunnel_posts = 0;  // first POST after a portal GET = connect, rest = extend
     std::string last_login_body;
     // Login succeeds only when this exact password is present ("" = accept all).
     std::string expected_password;
@@ -188,6 +190,7 @@ struct GatewayFixture {
             return http_response(200, "ok", {{"Set-Cookie", "GPSESSION=sess1; Path=/"}});
         }
         if (r.method == "GET" && r.path.rfind("/portal/index.html", 0) == 0) {
+            tunnel_posts = 0;  // a new connect follows
             return http_response(200,
                                  "<html><body><form action=\"/tunnel/start\" method=\"post\">"
                                  "<input type=\"hidden\" name=\"token\" value=\"t1\">"
@@ -555,6 +558,7 @@ TEST(clientflow, direct_flow_rejects_wrong_password_without_leaking_it) {
     gw.expected_password = "right-pass";
     auto dir = unique_cookie_dir();
     ClientConfig cfg = make_cfg(gw, dir);
+    cfg.want_tunnel = false;
 
     auto flow = ClientFlow::create(cfg, nullptr);
     REQUIRE(flow != nullptr);
@@ -573,6 +577,7 @@ TEST(clientflow, posture_failure_aborts_before_any_gateway_traffic) {
     auto dir = unique_cookie_dir();
     ClientConfig cfg = make_cfg(gw, dir);
     cfg.posture_check.program = "/bin/false";  // always exits 1
+    cfg.want_tunnel = false;
 
     auto flow = ClientFlow::create(cfg, nullptr);
     REQUIRE(flow != nullptr);
@@ -595,7 +600,9 @@ TEST(clientflow, missing_tunnel_backend_reports_clearly) {
     CHECK(!flow->run_direct(
         {"alice", "x"}, [] { return std::unique_ptr<tunnel::TunnelTransport>(nullptr); }, &err));
     CHECK(err.find("--no-tunnel") != std::string::npos);
+    CHECK_EQ(gw.totals(), 0);  // no credentials for a session that cannot start
 }
+
 
 TEST(clientflow, no_tunnel_mode_stops_at_endpoint) {
     GatewayFixture gw;
@@ -734,6 +741,7 @@ TEST(clientflow, browser_auth_rejects_payload_without_marker) {
     auto dir = unique_cookie_dir();
     ClientConfig cfg = make_cfg(gw, dir);
     cfg.browser_auth = true;
+    cfg.want_tunnel = false;
 
     auto flow = ClientFlow::create(cfg, nullptr);
     REQUIRE(flow != nullptr);
@@ -921,6 +929,106 @@ TEST(clientflow, trace_never_contains_callback_payload) {
         for (const auto& line : snapshot)
             CHECK(line.find("SAML-TRACE-PAYLOAD-X9") == std::string::npos);
     }
+}
+
+TEST(clientflow, can_reconnect_after_stop_and_refuses_a_second_session) {
+    GatewayFixture gw;
+    REQUIRE(gw.start());
+    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
+    cfg.want_tunnel = false;
+    cfg.session_extend_interval_s = 300;
+    auto flow = ClientFlow::create(cfg, nullptr);
+    REQUIRE(flow != nullptr);
+    std::string err;
+    CHECK(flow->run_direct({"alice", "x"}, nullptr, &err));
+    CHECK(!flow->run_direct({"alice", "x"}, nullptr, &err));
+    CHECK(err.find("already active") != std::string::npos);
+    const auto t0 = std::chrono::steady_clock::now();
+    flow->stop();  // must not sleep out the renewal interval
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    CHECK(flow->run_direct({"alice", "x"}, nullptr, &err));
+    flow.reset();  // destroying a reconnected flow must not abort
+}
+
+TEST(clientflow, metadata_stays_readable_after_stop) {
+    GatewayFixture gw;
+    REQUIRE(gw.start());
+    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
+    auto flow = ClientFlow::create(cfg, nullptr);
+    REQUIRE(flow != nullptr);
+    std::string err;
+    CHECK(flow->run_direct(
+        {"alice", "x"},
+        [] {
+            auto t = std::make_unique<FakeTransport>();
+            t->metadata_xml = "<tunnel-info><user>alice</user></tunnel-info>";
+            return std::unique_ptr<tunnel::TunnelTransport>(std::move(t));
+        },
+        &err));
+    flow->stop();
+    REQUIRE(flow->metadata() != nullptr);
+    CHECK_EQ(flow->metadata()->user, std::string("alice"));
+}
+
+TEST(clientflow, interrupted_cancels_the_browser_wait) {
+    GatewayFixture gw;
+    REQUIRE(gw.start());
+    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
+    cfg.browser_auth = true;
+    cfg.want_tunnel = false;
+    auto interrupt = std::make_shared<std::atomic<bool>>(false);
+    cfg.interrupted = [interrupt] { return interrupt->load(); };
+    auto flow = ClientFlow::create(cfg, nullptr);
+    REQUIRE(flow != nullptr);
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!flow->run_browser_auth(
+        nullptr, [&](const std::string&, const std::string&) { interrupt->store(true); }, &err));
+    CHECK(err.find("interrupted") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+}
+
+TEST(clientflow, gui_program_runs_alongside_the_callback_wait) {
+    GatewayFixture gw;
+    REQUIRE(gw.start());
+    const std::string dir = unique_cookie_dir();
+    const std::string script = dir + ".gui", pid_file = dir + ".pid";
+    FILE* f = std::fopen(script.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fprintf(f, "#!/bin/sh\nread url\necho $$ > %s\nexec sleep 60\n", pid_file.c_str());
+    std::fclose(f);
+    REQUIRE(::chmod(script.c_str(), 0700) == 0);
+
+    ClientConfig cfg = make_cfg(gw, dir);
+    cfg.browser_auth = true;
+    cfg.want_tunnel = false;
+    cfg.gui_program = script;
+    cfg.security.callback_timeout = std::chrono::seconds(10);
+    auto flow = ClientFlow::create(cfg, nullptr);
+    REQUIRE(flow != nullptr);
+    std::string err;
+    int pid = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(flow->run_browser_auth(
+        nullptr,
+        [&](const std::string&, const std::string& callback_url) {
+            // Ready while the GUI still runs: deliver once it has started.
+            for (int i = 0; i < 100 && pid == 0; ++i) {
+                if (FILE* p = std::fopen(pid_file.c_str(), "r")) {
+                    if (std::fscanf(p, "%d", &pid) != 1)
+                        pid = 0;
+                    std::fclose(p);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            CHECK(post_to_callback(callback_url, "globalprotectcallback:P"));
+        },
+        &err));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(8));
+    REQUIRE(pid > 0);
+    CHECK(::kill(pid, 0) != 0);  // the GUI was stopped once authentication ended
+    ::unlink(script.c_str());
+    ::unlink(pid_file.c_str());
 }
 
 int main() {

@@ -72,7 +72,11 @@ struct ClientConfig {
     posture::CheckConfig posture_check;  // empty program == disabled
 
     int session_extend_interval_s = 300;  // --extend-interval-s (min 1)
-    bool want_tunnel = true;              // false: stop after obtaining the endpoint (--no-tunnel)
+    bool want_tunnel = true;              // false: no tunnel; keep the session only (--no-tunnel)
+
+    // Polled while a run is waiting or between steps; returning true cancels
+    // the run (used for Ctrl-C). Optional.
+    std::function<bool()> interrupted;
 };
 
 // Resolve direct-credentials inputs from ClientConfig:
@@ -95,6 +99,10 @@ class ClientFlow {
     static std::unique_ptr<ClientFlow> create(const ClientConfig& cfg, std::string* err = nullptr);
     ~ClientFlow();  // stops the extension loop, tunnel, and auth servers
 
+    // Both run_*() refuse to start while a session is active, and send nothing
+    // when a tunnel is wanted but the factory yields no backend. After stop()
+    // (or expiry) the same object can run again.
+    //
     // Direct credentials: posture -> prelogin -> login -> connect -> tunnel.
     bool run_direct(const Credentials& creds, TransportFactory transport,
                     std::string* err = nullptr);
@@ -105,7 +113,8 @@ class ClientFlow {
     bool run_browser_auth(TransportFactory transport, const ServersReadyHook& on_ready = nullptr,
                           std::string* err = nullptr);
 
-    // Stop the session-extension loop and tear everything down. Idempotent.
+    // Stop the session-extension loop and tear everything down. Idempotent. Not
+    // to be called while a run_*() is executing: use ClientConfig::interrupted.
     void stop();
 
     const tunnel::SessionMetadata* metadata() const;  // valid after a successful run
@@ -123,7 +132,11 @@ class ClientFlow {
     ClientFlow& operator=(const ClientFlow&) = delete;
 
     bool run_posture(std::string* err);
-    bool finish_connect_and_tunnel(TransportFactory transport, std::string* err);
+    bool prepare(const TransportFactory& factory,
+                 std::unique_ptr<tunnel::TunnelTransport>* transport, std::string* err);
+    bool interrupted(std::string* err) const;
+    bool finish_connect_and_tunnel(std::unique_ptr<tunnel::TunnelTransport> transport,
+                                   std::string* err);
     void extension_loop();
 
     std::unique_ptr<Impl> impl_;
