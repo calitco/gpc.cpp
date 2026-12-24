@@ -99,7 +99,9 @@ bool spawn_with_stdin_secrets(const std::string& program, const std::vector<std:
 
 bool write_secret_file(const std::string& path, const std::string& data, bool overwrite,
                        std::string* err) {
-    int flags = O_WRONLY | O_CREAT | (overwrite ? 0 : O_EXCL);
+    // Truncate on overwrite (old bytes must not survive), and never write
+    // through a symlink.
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | (overwrite ? O_TRUNC : O_EXCL);
     int fd = ::open(path.c_str(), flags, 0600);
     if (fd < 0) {
         if (err)

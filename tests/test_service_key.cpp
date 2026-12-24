@@ -77,6 +77,22 @@ TEST(servicekey, load_refuses_wrong_length_and_all_zero) {
     ::unlink(path.c_str());
 }
 
+TEST(servicekey, load_refuses_longer_files) {
+    const std::string path = "/tmp/gp_key_test_long." + std::to_string(::getpid());
+    unsigned char hex_key[64];
+    for (int i = 0; i < 64; ++i)
+        hex_key[i] = 'a';
+    for (size_t len : {33u, 64u}) {
+        write_raw(path, hex_key, len, 0600);
+        ServiceKey k;
+        std::string err;
+        CHECK(!k.load_from_file(path, false, &err));
+        CHECK(err.find("exactly 32 bytes") != std::string::npos);
+        CHECK(!k.valid());
+    }
+    ::unlink(path.c_str());
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }
