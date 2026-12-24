@@ -1,8 +1,13 @@
 #include "gp/http_client.h"
 
 #include <curl/curl.h>
+#include <openssl/ssl.h>
+#include <openssl/x509.h>
 
 #include <cctype>
+
+#include "gp/cert_policy.h"
+#include "gp/trace.h"
 
 namespace gp::http {
 
@@ -17,7 +22,6 @@ namespace {
 struct CurlState {
     std::string* body = nullptr;
     std::size_t body_cap = 0;
-    long status_code = 0;
     bool size_cap_hit = false;
     // Header bookkeeping. `current_headers` collects the CURRENT hop's headers;
     // a new "HTTP/" status line starts a new hop and clears it (only the final
@@ -61,11 +65,6 @@ std::size_t header_cb(char* ptr, std::size_t size, std::size_t nmemb, void* user
     while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
         line.pop_back();
     if (line.size() > 5 && line.compare(0, 5, "HTTP/") == 0) {
-        try {
-            st->status_code = std::stol(trim(line.substr(9)));
-        } catch (...) {
-            // Malformed status line: keep the old value, never throw into curl.
-        }
         // New response hop: reset the header list (final hop wins; the last
         // hop's contents are copied into *headers after perform() returns).
         st->current_headers.clear();
@@ -87,7 +86,58 @@ std::size_t header_cb(char* ptr, std::size_t size, std::size_t nmemb, void* user
     return static_cast<std::size_t>(size * nmemb);
 }
 
-void configure(CURL* c, const SecurityOptions& opts) {
+// Replaces OpenSSL's chain verification to add the certificate pin, and to
+// record why a certificate accepted by --ignore-tls-errors was invalid. Host
+// name verification is done separately by libcurl.
+int verify_certificate(X509_STORE_CTX* ctx, void* arg) {
+    const auto& opts = *static_cast<const SecurityOptions*>(arg);
+    const bool chain_ok = X509_verify_cert(ctx) == 1;
+    if (opts.allow_insecure_tls) {
+        if (!chain_ok) {
+            GP_TRACE("http: INSECURE OPT-IN: accepting unvalidated certificate (",
+                     X509_verify_cert_error_string(X509_STORE_CTX_get_error(ctx)),
+                     ") via --ignore-tls-errors");
+        }
+        return 1;
+    }
+    if (!chain_ok)
+        return 0;
+    if (!opts.pinned_gateway_cert_sha256.has_value())
+        return 1;
+
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    std::string got;
+    if (X509_digest(X509_STORE_CTX_get0_cert(ctx), EVP_sha256(), md, &n) == 1) {
+        static const char* hex = "0123456789abcdef";
+        for (unsigned int i = 0; i < n; ++i) {
+            got += hex[md[i] >> 4];
+            got += hex[md[i] & 15];
+        }
+    }
+    if (got.empty() || got != cert::normalize_pin(*opts.pinned_gateway_cert_sha256)) {
+        GP_TRACE("http: rejected: certificate fingerprint mismatch (pinning enabled)");
+        X509_STORE_CTX_set_error(ctx, X509_V_ERR_CERT_REJECTED);
+        return 0;
+    }
+    return 1;
+}
+
+CURLcode configure_ssl_ctx(CURL*, void* ssl_ctx, void* arg) {
+    auto* ctx = static_cast<SSL_CTX*>(ssl_ctx);
+    const auto& opts = *static_cast<const SecurityOptions*>(arg);
+    if (opts.check_crl) {
+        // Every certificate in the chain, as in gp::cert.
+        X509_VERIFY_PARAM_set_flags(SSL_CTX_get0_param(ctx),
+                                    X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL);
+    }
+    SSL_CTX_set_cert_verify_callback(ctx, verify_certificate, arg);
+    return CURLE_OK;
+}
+
+// Apply the timeouts and the TLS policy. Returns false when the policy cannot
+// be applied, so that the request fails instead of running unprotected.
+bool configure(CURL* c, const SecurityOptions& opts) {
     // Mandatory timeouts (M-2): connect + total.
     curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT_MS,
                      static_cast<long>(opts.http_connect_timeout.count()));
@@ -98,13 +148,23 @@ void configure(CURL* c, const SecurityOptions& opts) {
     curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
     // TLS: verify by default; the old lenient behavior is only reachable via
     // the explicit --ignore-tls-errors switch.
-    if (opts.allow_insecure_tls) {
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L);
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L);
-    } else {
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L);
-        curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, opts.allow_insecure_tls ? 0L : 1L);
+    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, opts.allow_insecure_tls ? 0L : 2L);
+    bool ok = true;
+    // A resumed session skips certificate verification (and so the pin).
+    ok &= curl_easy_setopt(c, CURLOPT_SSL_SESSIONID_CACHE, 0L) == CURLE_OK;
+    if (opts.ca_bundle_path.has_value()) {
+        // Trust ONLY the operator's bundle, not the system directory.
+        ok &= curl_easy_setopt(c, CURLOPT_CAINFO, opts.ca_bundle_path->c_str()) == CURLE_OK;
+        ok &= curl_easy_setopt(c, CURLOPT_CAPATH, nullptr) == CURLE_OK;
     }
+    if (opts.check_crl && opts.crl_bundle_path.has_value()) {
+        ok &= curl_easy_setopt(c, CURLOPT_CRLFILE, opts.crl_bundle_path->c_str()) == CURLE_OK;
+    }
+    ok &= curl_easy_setopt(c, CURLOPT_SSL_CTX_FUNCTION, configure_ssl_ctx) == CURLE_OK;
+    ok &= curl_easy_setopt(c, CURLOPT_SSL_CTX_DATA, const_cast<SecurityOptions*>(&opts)) ==
+          CURLE_OK;
+    return ok;
 }
 
 HttpResponse perform(const SecurityOptions& opts, const std::string& method, const std::string& url,
@@ -121,7 +181,11 @@ HttpResponse perform(const SecurityOptions& opts, const std::string& method, con
         res.error = "curl_easy_init failed";
         return res;
     }
-    configure(c, opts);
+    if (!configure(c, opts)) {
+        res.error = "cannot apply the TLS policy (unsupported libcurl TLS backend)";
+        curl_easy_cleanup(c);
+        return res;
+    }
     if (!req_opts.follow_redirects) {
         // Stateful flows resolve Location themselves so cookies from each hop
         // can be ingested before the next request.
@@ -159,7 +223,7 @@ HttpResponse perform(const SecurityOptions& opts, const std::string& method, con
     } else {
         res.ok = true;
     }
-    res.status_code = st.status_code;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &res.status_code);
     if (headers)
         curl_slist_free_all(headers);
     curl_easy_cleanup(c);
