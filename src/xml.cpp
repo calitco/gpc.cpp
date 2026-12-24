@@ -1,7 +1,8 @@
-// Strict XML parser implementation. See include/gp/xml.h for the security
+// XML parser implementation. See include/gp/xml.h for the security
 // model (no DOCTYPE, no undeclared entities, depth/size caps).
 #include "gp/xml.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdlib>
 
@@ -50,8 +51,11 @@ struct Parser {
     size_t i = 0;
     int depth = 0;
     std::string err;
+    const bool recover;
+    std::vector<std::string> open;  // names of the elements being parsed
+    std::string pending_close;      // recovery: an ancestor still to be closed
 
-    explicit Parser(const std::string& d) : doc(d) {}
+    Parser(const std::string& d, Mode mode) : doc(d), recover(mode == Mode::Recover) {}
 
     bool fail(const std::string& msg) {
         if (err.empty())
@@ -76,64 +80,57 @@ struct Parser {
         return true;
     }
 
-    // Decode entities in [start, end) into out. Only the five predefined
-    // references and numeric refs are allowed.
+    // Decode the reference starting at doc[p] ('&') and ending before `end`.
+    // Only the five predefined references and numeric refs are allowed.
+    bool decode_reference(size_t p, size_t end, std::string* out, size_t* next) {
+        const size_t semi = doc.find(';', p);
+        if (semi == std::string::npos || semi >= end)
+            return fail("unterminated entity");
+        const std::string ref = doc.substr(p + 1, semi - p - 1);
+        *next = semi + 1;
+        for (const auto& [name, decoded] :
+             {std::pair{"amp", '&'}, std::pair{"lt", '<'}, std::pair{"gt", '>'},
+              std::pair{"quot", '"'}, std::pair{"apos", '\''}}) {
+            if (ref == name) {
+                out->push_back(decoded);
+                return true;
+            }
+        }
+        if (ref.empty() || ref[0] != '#')
+            return fail("undeclared entity &" + ref + "; (DOCTYPE/entities not allowed)");
+        const char* digits = ref.c_str() + 1;
+        int base = 10;
+        if (ref.size() >= 2 && (ref[1] == 'x' || ref[1] == 'X')) {
+            ++digits;
+            base = 16;
+        }
+        if (digits == ref.c_str() + ref.size())
+            return fail("empty numeric entity");
+        char* endp = nullptr;
+        const unsigned long v = std::strtoul(digits, &endp, base);
+        // Everything from `digits` to the end of the reference must be digits.
+        if (endp != ref.c_str() + ref.size())
+            return fail("bad numeric entity");
+        if (!encode_utf8(static_cast<unsigned>(v), out))
+            return fail("invalid code point in entity");
+        return true;
+    }
+
+    // Decode entities in [start, end) into out.
     bool decode_entities(size_t start, size_t end, std::string* out) {
         size_t p = start;
         while (p < end) {
+            size_t next = p + 1;
             if (doc[p] != '&') {
                 out->push_back(doc[p]);
-                ++p;
-                continue;
+            } else if (!decode_reference(p, end, out, &next)) {
+                if (!recover)
+                    return false;
+                err.clear();
+                out->push_back('&');  // not a reference: keep it as text
+                next = p + 1;
             }
-            size_t semi = doc.find(';', p);
-            if (semi == std::string::npos || semi > end)
-                return fail("unterminated entity");
-            std::string ref = doc.substr(p + 1, semi - p - 1);
-            char decoded = '\0';
-            unsigned cp = 0;
-            bool ok = false;
-            if (ref == "amp") {
-                decoded = '&';
-                ok = true;
-            } else if (ref == "lt") {
-                decoded = '<';
-                ok = true;
-            } else if (ref == "gt") {
-                decoded = '>';
-                ok = true;
-            } else if (ref == "quot") {
-                decoded = '"';
-                ok = true;
-            } else if (ref == "apos") {
-                decoded = '\'';
-                ok = true;
-            } else if (!ref.empty() && ref[0] == '#') {
-                const char* digits = ref.c_str() + 1;
-                int base = 10;
-                if (ref.size() >= 2 && (ref[1] == 'x' || ref[1] == 'X')) {
-                    ++digits;
-                    base = 16;
-                }
-                char* endp = nullptr;
-                if (digits == ref.c_str() + ref.size())
-                    return fail("empty numeric entity");
-                unsigned long v = std::strtoul(digits, &endp, base);
-                // Everything from `digits` to the end of the reference must be digits.
-                if (endp != ref.c_str() + ref.size())
-                    return fail("bad numeric entity");
-                cp = static_cast<unsigned>(v);
-                ok = encode_utf8(cp, out);
-                if (!ok)
-                    return fail("invalid code point in entity");
-                p = semi + 1;
-                continue;
-            } else {
-                return fail("undeclared entity &" + ref + "; (DOCTYPE/entities not allowed)");
-            }
-            if (ok && decoded)
-                out->push_back(decoded);
-            p = semi + 1;
+            p = next;
         }
         return true;
     }
@@ -202,6 +199,15 @@ struct Parser {
 
     bool parse_children(Element* el) {
         ++depth;
+        open.push_back(el->name);
+        const bool ok = parse_content(el);
+        open.pop_back();
+        --depth;
+        return ok;
+    }
+
+    // Everything up to and including the element's closing tag.
+    bool parse_content(Element* el) {
         bool ok = true;
         while (ok) {
             if (i >= doc.size())
@@ -217,10 +223,14 @@ struct Parser {
                         return fail("malformed closing tag");
                     ++i;
                     if (close_name != el->name) {
-                        return fail("mismatched closing tag </" + close_name + "> for <" +
-                                    el->name + ">");
+                        if (!recover) {
+                            return fail("mismatched closing tag </" + close_name + "> for <" +
+                                        el->name + ">");
+                        }
+                        // It ends this element; if it names an ancestor, that too.
+                        if (std::find(open.begin(), open.end(), close_name) != open.end())
+                            pending_close = close_name;
                     }
-                    --depth;
                     return true;
                 }
                 if (doc.compare(i, 4, "<!--") == 0) {
@@ -257,6 +267,11 @@ struct Parser {
                         return false;
                 }
                 el->children.push_back(std::move(child));
+                if (!pending_close.empty()) {
+                    if (pending_close == el->name)
+                        pending_close.clear();
+                    return true;
+                }
             } else {
                 size_t start = i;
                 while (i < doc.size() && doc[i] != '<')
@@ -267,7 +282,6 @@ struct Parser {
                 el->text += text;
             }
         }
-        --depth;
         return ok;
     }
 
@@ -336,13 +350,14 @@ struct Parser {
 
 }  // namespace
 
-bool parse_xml(const std::string& doc, size_t max_bytes, Element* root, std::string* err) {
+bool parse_xml(const std::string& doc, size_t max_bytes, Element* root, std::string* err,
+               Mode mode) {
     if (doc.size() > max_bytes) {
         if (err)
             *err = "document exceeds size cap";
         return false;
     }
-    Parser p(doc);
+    Parser p(doc, mode);
     bool ok = p.run(root);
     if (!ok && err)
         *err = p.err;

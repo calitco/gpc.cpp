@@ -3,6 +3,7 @@
 #include "test_framework.h"
 
 using gp::xml::Element;
+using gp::xml::Mode;
 
 namespace {
 
@@ -97,6 +98,43 @@ TEST(xml, comments_and_pis_around_the_root_are_allowed) {
     CHECK(err.find("DOCTYPE") != std::string::npos);
     CHECK(!parse_xml("<!-- unterminated <prelogin/>", 1000, &r, &err));
     CHECK(!parse_xml("<a/><b/>", 1000, &r, &err));
+}
+
+TEST(xml, recover_mode_keeps_bare_ampersands_and_closes_misnamed_tags) {
+    Element r;
+    std::string err;
+    // Seen from real servers, and in OpenConnect's fake one.
+    const std::string doc =
+        "<response><msg a=\"x & y\">A & B &nbsp; &amp; C</msg>"
+        "<ipsec><hmac-algo>sha1</hmac-alog><port>1</port></ipsec>"
+        "<head><meta></head><next>n</next></response>";
+    CHECK(!parse_xml(doc, 4096, &r, &err));  // strict by default
+    REQUIRE(parse_xml(doc, 4096, &r, &err, Mode::Recover));
+    CHECK_EQ(r.child("msg")->text, std::string("A & B &nbsp; & C"));
+    CHECK_EQ(std::string(r.child("msg")->attr("a")), std::string("x & y"));
+    const Element* ipsec = r.child("ipsec");
+    REQUIRE(ipsec != nullptr);
+    CHECK_EQ(ipsec->child("hmac-algo")->text, std::string("sha1"));
+    CHECK_EQ(ipsec->child("port")->text, std::string("1"));
+    // </head> names an ancestor of the unclosed <meta>: both end there.
+    REQUIRE(r.child("head") != nullptr);
+    CHECK(r.child("head")->child("meta") != nullptr);
+    CHECK_EQ(r.child("next")->text, std::string("n"));
+}
+
+TEST(xml, recover_mode_keeps_the_limits) {
+    Element r;
+    std::string err;
+    CHECK(!parse_xml("<!DOCTYPE a><a/>", 4096, &r, &err, Mode::Recover));
+    CHECK(!parse_xml("<a><!ENTITY x></a>", 4096, &r, &err, Mode::Recover));
+    CHECK(!parse_xml("<a>truncated", 4096, &r, &err, Mode::Recover));
+    CHECK(!parse_xml(std::string("<a>\0</a>", 8), 4096, &r, &err, Mode::Recover));
+    CHECK(!parse_xml("<a/><b/>", 4096, &r, &err, Mode::Recover));
+    CHECK(!parse_xml("<a>x</a>", 4, &r, &err, Mode::Recover));
+    std::string deep;
+    for (int i = 0; i < 40; ++i)
+        deep += "<a>";
+    CHECK(!parse_xml(deep, 4096, &r, &err, Mode::Recover));
 }
 
 int main() {
