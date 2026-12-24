@@ -233,11 +233,9 @@ void ServiceDaemon::accept_loop() {
         int cfd = listener_->accept_with_timeout(100);
         if (cfd < 0)
             continue;  // timeout or stopping
-        const auto deadline =
-            net::Clock::now() + std::chrono::milliseconds(cfg_.conn_lifetime_ms);
+        const auto deadline = net::Clock::now() + std::chrono::milliseconds(cfg_.conn_lifetime_ms);
         // Over the cap the connection is dropped immediately.
-        connections_->spawn(
-            cfd, [this, deadline](int fd) { handle_conn(fd, deadline); }, deadline);
+        connections_->spawn(cfd, [this, deadline](int fd) { handle_conn(fd, deadline); }, deadline);
     }
 }
 

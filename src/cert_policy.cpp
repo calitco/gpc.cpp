@@ -75,8 +75,8 @@ OpenSslCertificateVerifier::OpenSslCertificateVerifier(const SecurityOptions& op
         }
         // CRL_CHECK alone checks only the leaf; CRL_CHECK_ALL extends it to
         // the whole chain.
-        if (X509_STORE_set_flags(impl_->store,
-                                 X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) != 1) {
+        if (X509_STORE_set_flags(impl_->store, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL) !=
+            1) {
             impl_->broken = true;
             impl_->broken_reason = "cannot enable CRL checking";
             return;

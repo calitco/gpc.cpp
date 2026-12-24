@@ -167,8 +167,8 @@ bool configure(CURL* c, const SecurityOptions& opts) {
         ok &= curl_easy_setopt(c, CURLOPT_CRLFILE, opts.crl_bundle_path->c_str()) == CURLE_OK;
     }
     ok &= curl_easy_setopt(c, CURLOPT_SSL_CTX_FUNCTION, configure_ssl_ctx) == CURLE_OK;
-    ok &= curl_easy_setopt(c, CURLOPT_SSL_CTX_DATA, const_cast<SecurityOptions*>(&opts)) ==
-          CURLE_OK;
+    ok &=
+        curl_easy_setopt(c, CURLOPT_SSL_CTX_DATA, const_cast<SecurityOptions*>(&opts)) == CURLE_OK;
     return ok;
 }
 

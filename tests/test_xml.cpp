@@ -88,9 +88,10 @@ TEST(xml, decodes_numeric_entities_and_surrogate_rejection) {
 TEST(xml, comments_and_pis_around_the_root_are_allowed) {
     Element r;
     std::string err;
-    CHECK(parse_xml("<?xml version=\"1.0\"?>\n<!-- a -->\n<?xml-stylesheet href=\"x\"?>\n"
-                    "<prelogin/>\n<!-- b -->\n",
-                    1000, &r, &err));
+    CHECK(
+        parse_xml("<?xml version=\"1.0\"?>\n<!-- a -->\n<?xml-stylesheet href=\"x\"?>\n"
+                  "<prelogin/>\n<!-- b -->\n",
+                  1000, &r, &err));
     CHECK_EQ(r.name, std::string("prelogin"));
     CHECK(!parse_xml("<!-- a --><!DOCTYPE x><prelogin/>", 1000, &r, &err));
     CHECK(err.find("DOCTYPE") != std::string::npos);

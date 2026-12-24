@@ -253,8 +253,8 @@ TEST(cookie_store, dates_in_any_rfc6265_form) {
 
 TEST(cookie_store, far_future_expiry_does_not_overflow) {
     std::string dir = tmp_dir();
-    for (const char* attr : {"Expires=Fri, 31 Dec 9999 23:59:59 GMT", "Max-Age=99999999999999999999",
-                             "Max-Age=9223372036854775807"}) {
+    for (const char* attr : {"Expires=Fri, 31 Dec 9999 23:59:59 GMT",
+                             "Max-Age=99999999999999999999", "Max-Age=9223372036854775807"}) {
         {
             Store s = Store::open(dir, nullptr);
             CHECK(s.set(*parse_set_cookie(std::string("F=1; ") + attr, "gw.test"), nullptr));
@@ -296,7 +296,8 @@ TEST(cookie_store, hosts_compare_case_insensitively) {
 }
 
 TEST(cookie_store, default_directory_is_per_user) {
-    const std::string old_run = std::getenv("XDG_RUNTIME_DIR") ? std::getenv("XDG_RUNTIME_DIR") : "";
+    const std::string old_run =
+        std::getenv("XDG_RUNTIME_DIR") ? std::getenv("XDG_RUNTIME_DIR") : "";
     std::string dir = tmp_dir();
     ::setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
     CHECK_EQ(Store::default_dir(), dir + "/gpclient/cookies");

@@ -104,9 +104,9 @@ bool parse_line(const std::string& raw, Cookie* out, bool* ok) {
     long exp = std::strtol(f[4].c_str(), &end, 10);
     if (end == f[4].c_str() || *end != '\0')
         return false;
-    c.expires = exp <= 0 ? std::nullopt
-                         : std::optional<std::chrono::system_clock::time_point>(
-                               expiry_from_unix(exp));
+    c.expires = exp <= 0
+                    ? std::nullopt
+                    : std::optional<std::chrono::system_clock::time_point>(expiry_from_unix(exp));
     c.name = f[5];
     c.value = f[6];
     if (c.domain.empty() || c.name.empty())

@@ -155,8 +155,7 @@ bool CallbackListener::start(std::string* err) {
     const std::string dir = (tmpdir && *tmpdir) ? tmpdir : "/tmp";
     const std::string path = dir + "/gp_callback_port." + std::to_string(::getpid()) + "." +
                              rand::to_hex(rand::random_bytes(8));
-    const int fd =
-        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return fail("cannot create port file");
     // fchmod defeats a restrictive or permissive umask.
@@ -196,8 +195,8 @@ void CallbackListener::worker_loop() {
         }
         // Accept in short slices so stop() and the deadline are noticed.
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-        const int cfd = im.listener.accept_with_timeout(
-            static_cast<int>(std::min<long long>(left, 100)));
+        const int cfd =
+            im.listener.accept_with_timeout(static_cast<int>(std::min<long long>(left, 100)));
         if (cfd < 0)
             continue;
         const auto conn_deadline = std::min(net::Clock::now() + kConnectionDeadline, deadline);

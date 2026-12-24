@@ -187,16 +187,16 @@ void AuthServer::worker_loop() {
         const auto now = net::Clock::now();
         if (now >= deadline) {
             if (im.claim()) {
-                im.publish(AuthServerResult::Status::Timeout,
-                           "deadline reached (" + std::to_string(total_requests) +
-                               " request(s) seen)");
+                im.publish(
+                    AuthServerResult::Status::Timeout,
+                    "deadline reached (" + std::to_string(total_requests) + " request(s) seen)");
             }
             break;
         }
         // Accept in short slices so stop() and the deadline are noticed.
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - now).count();
-        const int cfd = im.listener.accept_with_timeout(
-            static_cast<int>(std::min<long long>(left, 100)));
+        const int cfd =
+            im.listener.accept_with_timeout(static_cast<int>(std::min<long long>(left, 100)));
         if (cfd < 0)
             continue;
         ++total_requests;
