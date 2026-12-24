@@ -1,267 +1,110 @@
 // Tests for Wave H: the end-to-end client orchestrator (ClientFlow), the
-// credential readers, and gpclient CLI parsing. All gateway traffic goes to a
-// local loopback fixture server; the tunnel step uses a fake transport.
+// credential readers, and gpclient CLI parsing. Portal and gateway traffic goes
+// to a fake GlobalProtect server on loopback; the tunnel step uses a fake
+// transport.
 #include <gp/client_flow.h>
 #include <gp/trace.h>
 #include <gp/tunnel_client.h>
-#include <netinet/in.h>
-#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <csignal>
+#include <cstdlib>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <thread>
+#include <vector>
 
-#include "net_common.h"  // internal helper, exposed for tests
+#include "gp_test_server.h"
 #include "net_test_util.h"
 #include "test_framework.h"
 
 using gp::SecurityOptions;
 using namespace gp::client;
+using gp::test::callback_link;
+using gp::test::FakeGlobalProtect;
 namespace tunnel = gp::tunnel;
 
 namespace {
 
-// ---------------------------------------------------------------------------
-// Loopback fixture gateway (prelogin / login / portal / connect / extend)
-// ---------------------------------------------------------------------------
-
-std::string http_response(int status, const std::string& body,
-                          const std::vector<std::pair<std::string, std::string>>& extra = {}) {
-    static const char* reasons[] = {"OK", "Found", "Unauthorized", "Not Found"};
-    int idx = status == 200 ? 0 : status == 302 ? 1 : status == 401 ? 2 : 3;
-    std::string resp = "HTTP/1.1 " + std::to_string(status) + " " + reasons[idx] + "\r\n";
-    for (const auto& h : extra)
-        resp += h.first + ": " + h.second + "\r\n";
-    resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
-    resp += "Connection: close\r\n\r\n";
-    resp += body;
-    return resp;
-}
-
-std::string read_request(int fd) {
-    std::string buf;
-    char tmp[4096];
-    while (buf.find("\r\n\r\n") == std::string::npos) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0)
-            return buf;
-        buf.append(tmp, static_cast<size_t>(n));
-    }
-    auto sep = buf.find("\r\n\r\n");
-    std::string head = buf.substr(0, sep);
-    long content_length = 0;
-    size_t line_start = 0;
-    while (line_start < head.size()) {
-        auto line_end = head.find("\r\n", line_start);
-        std::string line = head.substr(line_start, line_end - line_start);
-        auto colon = line.find(':');
-        if (colon != std::string::npos) {
-            std::string name = line.substr(0, colon);
-            for (auto& c : name)
-                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-            if (name == "content-length")
-                content_length = std::atol(line.c_str() + colon + 1);
-        }
-        line_start = (line_end == std::string::npos) ? head.size() : line_end + 2;
-    }
-    long have = static_cast<long>(buf.size() - sep - 4);
-    while (have < content_length) {
-        ssize_t n = ::recv(fd, tmp, sizeof(tmp), 0);
-        if (n <= 0)
-            break;
-        buf.append(tmp, static_cast<size_t>(n));
-        have += n;
-    }
-    return buf;
-}
-
-struct ParsedReq {
-    std::string method;
-    std::string path;
-    std::string body;
+// What the fake backend saw; outlives the flow that owns the transport.
+struct TunnelRecord {
+    std::string endpoint;
+    std::string cookie;
+    std::string metadata_xml;
+    bool refuse = false;
+    int connects = 0;
+    int disconnects = 0;
 };
 
-ParsedReq parse_request(const std::string& raw) {
-    ParsedReq r;
-    auto sep = raw.find("\r\n\r\n");
-    if (sep == std::string::npos)
-        return r;
-    std::string head = raw.substr(0, sep);
-    r.body = raw.substr(sep + 4);
-    size_t line_start = 0;
-    bool first = true;
-    while (line_start < head.size()) {
-        auto line_end = head.find("\r\n", line_start);
-        std::string line = head.substr(line_start, line_end - line_start);
-        if (first) {
-            auto sp1 = line.find(' ');
-            auto sp2 = line.rfind(' ');
-            if (sp1 != std::string::npos && sp2 > sp1) {
-                r.method = line.substr(0, sp1);
-                r.path = line.substr(sp1 + 1, sp2 - sp1 - 1);
-            }
-            first = false;
-        }
-        line_start = (line_end == std::string::npos) ? head.size() : line_end + 2;
-    }
-    return r;
-}
-
-struct GatewayFixture {
-    gp::net::TcpListener listener;
-    std::thread thread;
-    uint16_t port = 0;
-    std::mutex mu;
-    int total_requests = 0;
-    int login_posts = 0;
-    int tunnel_posts = 0;  // first POST after a portal GET = connect, rest = extend
-    std::string last_login_body;
-    // Login succeeds only when this exact password is present ("" = accept all).
-    std::string expected_password;
-    // Renewals (every POST after connect) are redirected to the login page.
-    std::atomic<bool> expire_session{false};
-    // Set by the destructor so the serve loop can tell an idle accept timeout
-    // apart from a real shutdown and keep serving in between.
-    std::atomic<bool> stopping{false};
-
-    GatewayFixture() = default;
-    GatewayFixture(const GatewayFixture&) = delete;
-    GatewayFixture& operator=(const GatewayFixture&) = delete;
-
-    ~GatewayFixture() {
-        stopping.store(true);
-        if (thread.joinable())
-            thread.join();  // the thread uses the listener until it returns
-    }
-
-    std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port); }
-
-    bool start(int max_requests = 48) {
-        if (!listener.bind_to("127.0.0.1", 0))
-            return false;
-        port = listener.port();
-        thread = std::thread([this, max_requests] { serve(max_requests); });
-        return true;
-    }
-
-    void serve(int max_requests) {
-        for (int i = 0; i < max_requests; ++i) {
-            int cfd = listener.accept_with_timeout(250);
-            if (cfd < 0) {
-                if (stopping.load())
-                    break;
-                continue;  // idle gap between requests: keep serving until teardown
-            }
-            ParsedReq r = parse_request(read_request(cfd));
-            std::string resp = handle(r);
-            gp::net::send_all(cfd, resp.data(), resp.size());
-            ::close(cfd);
-        }
-    }
-
-    std::string handle(const ParsedReq& r) {
-        std::lock_guard lk(mu);
-        ++total_requests;
-        if (r.method == "GET" && r.path.rfind("/sslvpnd/prelogin.xml", 0) == 0) {
-            return http_response(200, "<prelogin><session_id>TESTIKEY</session_id></prelogin>",
-                                 {{"Set-Cookie", "IKEY=abc; Path=/; HttpOnly"}});
-        }
-        if (r.method == "GET" && r.path == "/sslvpn-login") {
-            return http_response(200,
-                                 "<html><body><form action=\"/sslvpn-login\" method=\"post\">"
-                                 "<input type=\"hidden\" name=\"IKEY\" value=\"TESTIKEY\">"
-                                 "</form></body></html>");
-        }
-        if (r.method == "POST" && r.path == "/sslvpn-login") {
-            ++login_posts;
-            last_login_body = r.body;
-            if (!expected_password.empty() &&
-                r.body.find("password=" + expected_password) == std::string::npos) {
-                return http_response(401, "bad credentials");
-            }
-            return http_response(200, "ok", {{"Set-Cookie", "GPSESSION=sess1; Path=/"}});
-        }
-        if (r.method == "GET" && r.path.rfind("/portal/index.html", 0) == 0) {
-            tunnel_posts = 0;  // a new connect follows
-            return http_response(200,
-                                 "<html><body><form action=\"/tunnel/start\" method=\"post\">"
-                                 "<input type=\"hidden\" name=\"token\" value=\"t1\">"
-                                 "</form></body></html>");
-        }
-        if (r.method == "POST" && r.path == "/tunnel/start") {
-            ++tunnel_posts;
-            if (tunnel_posts > 1 && expire_session.load())
-                return http_response(302, "", {{"Location", "/sslvpn-login"}});
-            if (tunnel_posts == 1)
-                return http_response(302, "",
-                                     {{"Location", base_url() + "/tunnel/start?proto=ipsec"}});
-            return http_response(200, "renewed");
-        }
-        return http_response(404, "not found");
-    }
-
-    int totals() {
-        std::lock_guard lk(mu);
-        return total_requests;
-    }
-};
-
-// Fake tunnel backend for flow tests (no handshake certificate presented).
 class FakeTransport : public tunnel::TunnelTransport {
    public:
-    bool present_cert = false;
-    std::string metadata_xml;
-    int connect_calls = 0;
-    int disconnect_calls = 0;
-    std::string last_cookie_header;
-
-    bool connect(const tunnel::TunnelConfig&, const std::string& cookie_header,
-                 CertCallback on_cert, std::string* err) override {
-        ++connect_calls;
-        last_cookie_header = cookie_header;
-        if (present_cert && !on_cert({})) {
-            if (err)
-                *err = "certificate rejected";
-            return false;
-        }
-        connected_ = true;
-        return true;
+    explicit FakeTransport(std::shared_ptr<TunnelRecord> record) : record_(std::move(record)) {}
+    bool connect(const tunnel::TunnelConfig& cfg, const std::string& session_cookie, CertCallback,
+                 std::string* err) override {
+        ++record_->connects;
+        record_->endpoint = cfg.endpoint_url;
+        record_->cookie = session_cookie;
+        if (record_->refuse && err)
+            *err = "handshake failed";
+        connected_ = !record_->refuse;
+        return connected_;
     }
     void disconnect() override {
-        ++disconnect_calls;
+        ++record_->disconnects;
         connected_ = false;
     }
     bool connected() const override { return connected_; }
-    std::string session_metadata_xml() const override { return metadata_xml; }
+    std::string session_metadata_xml() const override { return record_->metadata_xml; }
 
    private:
+    std::shared_ptr<TunnelRecord> record_;
     bool connected_ = false;
 };
 
-std::string unique_cookie_dir() {
-    char tmpl[] = "/tmp/gp_flow_XXXXXX";
-    int fd = mkstemp(tmpl);
-    REQUIRE(fd >= 0);
-    ::close(fd);
-    ::unlink(tmpl);  // leave a free, unique name for the directory
-    return tmpl;
+ClientFlow::TransportFactory backend(std::shared_ptr<TunnelRecord> record) {
+    return [record]() -> std::unique_ptr<tunnel::TunnelTransport> {
+        return std::make_unique<FakeTransport>(record);
+    };
 }
 
-ClientConfig make_cfg(const GatewayFixture& gw, const std::string& cookie_dir) {
+// A directory for one cookie jar, removed afterwards.
+struct TempDir {
+    std::string path;
+    TempDir() {
+        char tmpl[] = "/tmp/gp_flow_XXXXXX";
+        const char* made = mkdtemp(tmpl);
+        path = made ? made : "";
+    }
+    ~TempDir() {
+        std::error_code ignored;
+        std::filesystem::remove_all(path, ignored);
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+};
+
+ClientConfig make_cfg(const FakeGlobalProtect& server, const TempDir& dir) {
     ClientConfig cfg;
-    cfg.gateway.gateway_host = "127.0.0.1";
-    cfg.gateway.base_url = gw.base_url();
-    cfg.cookie_dir = cookie_dir;
-    cfg.tunnel_cfg.proto = "ipsec";
-    cfg.session_extend_interval_s = 1;
+    cfg.gateway.gateway_host = server.address();
+    cfg.gateway.base_url = server.base_url();
+    cfg.cookie_dir = dir.path + "/jar";
+    cfg.check_interval_s = 1;
+    cfg.want_tunnel = false;
+    cfg.security.callback_timeout = std::chrono::seconds(5);
     return cfg;
+}
+
+std::unique_ptr<ClientFlow> flow_for(const ClientConfig& cfg) {
+    std::string err;
+    auto flow = ClientFlow::create(cfg, &err);
+    REQUIRE(flow != nullptr);
+    return flow;
 }
 
 bool parse_args(const std::vector<std::string>& args, ClientConfig& out,
@@ -270,6 +113,35 @@ bool parse_args(const std::vector<std::string>& args, ClientConfig& out,
     for (const auto& a : args)
         ptrs.push_back(const_cast<char*>(a.c_str()));
     return parse_gpclient_args(static_cast<int>(ptrs.size()), ptrs.data(), out, err);
+}
+
+// POST `payload` to the callback URL, as a sign-in link handler would.
+bool post_to_callback(const std::string& url, const std::string& payload) {
+    const size_t colon = url.rfind(':');
+    const size_t slash = url.find('/', colon);
+    const auto port = static_cast<uint16_t>(std::atoi(url.c_str() + colon + 1));
+    const std::string reply =
+        gp::testnet::http_roundtrip("127.0.0.1", port, "POST", url.substr(slash), payload);
+    return gp::testnet::status_of(reply).find("200") != std::string::npos;
+}
+
+// A browser that signs in at once and delivers `link`.
+ClientFlow::SignInHook browser(const std::string& link, int* sign_ins = nullptr) {
+    return [link, sign_ins](const ClientFlow::SignInPage& page) {
+        if (sign_ins)
+            ++*sign_ins;
+        CHECK(post_to_callback(page.callback_url, link));
+    };
+}
+
+std::string good_link() {
+    return callback_link("alice", "prelogin-cookie", FakeGlobalProtect::kPreloginCookie);
+}
+
+bool wait_until(const std::function<bool()>& done) {
+    for (int i = 0; i < 100 && !done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    return done();
 }
 
 // Installs a collecting trace sink; clears it on destruction (RAII, so a
@@ -294,10 +166,6 @@ struct TraceCapture {
             if (l.find(needle) != std::string::npos)
                 return true;
         return false;
-    }
-    size_t count() {
-        std::lock_guard lk(mu);
-        return lines.size();
     }
 };
 
@@ -398,6 +266,7 @@ TEST(clientflow, args_missing_gateway) {
     std::string err;
     CHECK(!parse_args({"gpclient", "--user", "a", "--password-on-stdin"}, cfg, &err));
     CHECK(err.find("--gateway") != std::string::npos);
+    CHECK(err.find("--portal") != std::string::npos);
 }
 
 TEST(clientflow, args_mutually_exclusive_password_sources) {
@@ -441,7 +310,7 @@ TEST(clientflow, args_security_switches_passthrough) {
 
 TEST(clientflow, args_numbers_are_not_truncated) {
     for (const char* bad : {"4294967296", "2147483648", "99999999999999999999", "-1", " 5", "5x"}) {
-        for (const char* flag : {"--extend-interval-s", "--posture-timeout-ms"}) {
+        for (const char* flag : {"--check-interval-s", "--posture-timeout-ms"}) {
             ClientConfig cfg;
             std::string err;
             CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", flag, bad}, cfg,
@@ -473,303 +342,578 @@ TEST(clientflow, args_unknown_arguments_are_rejected_without_echoing_values) {
 TEST(clientflow, args_invalid_interval) {
     ClientConfig cfg;
     std::string err;
-    CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", "--extend-interval-s", "0"},
+    CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", "--check-interval-s", "0"},
                       cfg, &err));
     CHECK(!err.empty());
 }
 
-// ---------------------------------------------------------------------------
-// Direct-credentials flow (end to end against the fixture gateway)
-// ---------------------------------------------------------------------------
-
-TEST(clientflow, direct_flow_end_to_end) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-
-    auto h = std::make_shared<std::unique_ptr<FakeTransport>>(std::make_unique<FakeTransport>());
-    FakeTransport* raw = h->get();
-    raw->metadata_xml =
-        "<tunnel-info><user user-expires=\"2030-01-01T00:00:00Z\">alice</user></tunnel-info>";
-    ClientFlow::TransportFactory factory =
-        [h]() mutable -> std::unique_ptr<tunnel::TunnelTransport> {
-        return std::unique_ptr<tunnel::TunnelTransport>(std::move(*h));
-    };
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+TEST(clientflow, args_portal) {
+    ClientConfig cfg;
     std::string err;
-    bool ok_direct = flow->run_direct({"alice", "secret123"}, factory, &err);
-    if (!ok_direct)
-        std::cerr << "run_direct failed: " << err << "\n";
-    CHECK(ok_direct);
+    CHECK(parse_args({"gpclient", "--portal", "vpn.example.com", "--portal-gateway", "East",
+                      "--browser-auth", "--extend-interval-s", "60"},
+                     cfg, &err));
+    CHECK(cfg.use_portal);
+    CHECK_EQ(cfg.gateway.gateway_host, std::string("vpn.example.com"));
+    CHECK_EQ(cfg.gateway.base_url, std::string("https://vpn.example.com"));
+    CHECK_EQ(cfg.portal_gateway, std::string("East"));
+    CHECK_EQ(cfg.check_interval_s, 60);  // the old option name still works
 
-    // Portal exchange happened with the right credentials.
-    {
-        std::lock_guard lk(gw.mu);
-        CHECK_EQ(gw.login_posts, 1);
-        CHECK(gw.last_login_body.find("username=alice") != std::string::npos);
-        CHECK(gw.last_login_body.find("password=secret123") != std::string::npos);
+    ClientConfig both;
+    CHECK(
+        !parse_args({"gpclient", "--portal", "a", "--gateway", "b", "--browser-auth"}, both, &err));
+    CHECK(err.find("exactly one") != std::string::npos);
+    ClientConfig stray;
+    CHECK(!parse_args({"gpclient", "--gateway", "b", "--portal-gateway", "x", "--browser-auth"},
+                      stray, &err));
+    CHECK(err.find("--portal-gateway") != std::string::npos);
+}
+
+TEST(clientflow, args_default_origin_follows_the_server_finally_named) {
+    ClientConfig cfg;
+    CHECK(parse_args({"gpclient", "--gateway", "a", "--gateway", "b", "--browser-auth"}, cfg));
+    CHECK_EQ(cfg.gateway.base_url, std::string("https://b"));
+    ClientConfig first;
+    CHECK(parse_args({"gpclient", "--base-url", "https://x", "--gateway", "b", "--browser-auth"},
+                     first));
+    CHECK_EQ(first.gateway.base_url, std::string("https://x"));
+}
+
+TEST(clientflow, args_of_the_old_protocol_are_refused) {
+    for (const char* gone : {"--callback-return-path", "--callback-field"}) {
+        ClientConfig cfg;
+        std::string err;
+        CHECK(!parse_args({"gpclient", "--gateway", "h", "--browser-auth", gone, "x"}, cfg, &err));
+        CHECK(err.find(gone) != std::string::npos);
     }
+}
 
-    // Tunnel endpoint obtained from the connect redirect; cookies forwarded.
-    CHECK_EQ(flow->tunnel_endpoint(), gw.base_url() + "/tunnel/start?proto=ipsec");
-    CHECK(raw->connect_calls == 1);
-    CHECK(raw->last_cookie_header.find("IKEY=abc") != std::string::npos);
-    CHECK(raw->last_cookie_header.find("GPSESSION=sess1") != std::string::npos);
+// ---------------------------------------------------------------------------
+// Password sign-in
+// ---------------------------------------------------------------------------
 
-    // Session metadata surfaced through the tunnel client.
+TEST(clientflow, gateway_flow_end_to_end) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.want_tunnel = true;
+    auto record = std::make_shared<TunnelRecord>();
+    record->metadata_xml =
+        "<tunnel-info><user user-expires=\"2030-01-01T00:00:00Z\">alice</user></tunnel-info>";
+
+    auto flow = flow_for(cfg);
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, backend(record), &err));
+    CHECK_EQ(server.count("/ssl-vpn/prelogin.esp"), 1);
+    CHECK_EQ(server.count("/global-protect/prelogin.esp"), 0);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 1);
+
+    // The tunnel gets the endpoint and the cookie libopenconnect understands.
+    CHECK_EQ(flow->tunnel_endpoint(), server.base_url() + "/ssl-tunnel-connect.sslvpn");
+    CHECK_EQ(record->endpoint, flow->tunnel_endpoint());
+    CHECK(record->cookie.find("authcookie=" + std::string(FakeGlobalProtect::kAuthCookie) +
+                              "&portal=Portal-1&user=alice&") == 0);
+    CHECK_EQ(flow->gateway_name(), server.address());
+    CHECK_EQ(flow->tunnel_settings().ip_address, std::string("10.9.8.7"));
     REQUIRE(flow->metadata() != nullptr);
-    CHECK(flow->metadata()->present);
     CHECK_EQ(flow->metadata()->user, std::string("alice"));
 
-    // Session-extension loop renews on its 1s interval.
+    // The session is checked on its interval.
     std::this_thread::sleep_for(std::chrono::milliseconds(2300));
-    CHECK(flow->session_extensions() >= 2);
+    CHECK(flow->session_checks() >= 2);
+    CHECK_EQ(flow->check_failures(), 0);
 
-    flow->stop();  // joins the extension thread, disconnects the tunnel
-    CHECK(raw->disconnect_calls == 1);
-}
-
-TEST(clientflow, expired_session_stops_renewals_and_is_reported) {
-    GatewayFixture gw;
-    gw.expire_session = true;
-    REQUIRE(gw.start());
-    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
-    cfg.want_tunnel = false;
-    std::string err;
-    auto flow = ClientFlow::create(cfg, &err);
-    REQUIRE(flow != nullptr);
-    CHECK(flow->run_direct(Credentials{"alice", "pw"}, nullptr, &err));
-    for (int i = 0; i < 100 && !flow->session_expired(); ++i)
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    CHECK(flow->session_expired());
-    CHECK_EQ(flow->session_extensions(), 0);
-    CHECK_EQ(flow->renewal_failures(), 1);
-    CHECK(flow->last_renewal_error().find("expired") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 0);
+    flow->stop();  // joins the check thread, disconnects, logs out
+    CHECK_EQ(record->disconnects, 1);
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 1);
     flow->stop();
+    flow.reset();
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 1);
 }
 
-TEST(clientflow, direct_flow_rejects_wrong_password_without_leaking_it) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    gw.expected_password = "right-pass";
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.want_tunnel = false;
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+TEST(clientflow, portal_flow_picks_the_best_gateway_and_hands_over_the_cookie) {
+    FakeGlobalProtect server;
+    server.gateway_names = {"Slow", "Fast"};
+    server.portal_hands_out_cookie = true;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    auto flow = flow_for(cfg);
     std::string err;
-    CHECK(!flow->run_direct(
-        {"alice", "wrong-pass"}, [] { return std::unique_ptr<tunnel::TunnelTransport>(nullptr); },
-        &err));
-    CHECK(err.find("401") != std::string::npos);
-    // The error must not contain the password (H-3/M-3).
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK_EQ(server.count("/global-protect/prelogin.esp"), 1);
+    CHECK_EQ(server.count("/global-protect/getconfig.esp"), 1);
+    CHECK_EQ(server.count("/ssl-vpn/prelogin.esp"), 0);  // the cookie goes straight in
+    const auto login = server.last("/ssl-vpn/login.esp");
+    CHECK_EQ(login.field("portal-userauthcookie"), std::string(FakeGlobalProtect::kPortalCookie));
+    CHECK_EQ(login.field("passwd"), std::string("secret123"));
+    CHECK_EQ(server.last("/ssl-vpn/getconfig.esp").field("app-version"), std::string("6.2.1-9"));
+    CHECK_EQ(flow->gateway_name(), server.address());
+    flow->stop();
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 1);
+}
+
+TEST(clientflow, portal_flow_unknown_gateway_name_lists_the_choices) {
+    FakeGlobalProtect server;
+    server.gateway_names = {"East", "West"};
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    cfg.portal_gateway = "North";
+    auto flow = flow_for(cfg);
+    std::string err;
+    CHECK(!flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("North") != std::string::npos);
+    CHECK(err.find("East") != std::string::npos);
+    CHECK(err.find("West") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 0);
+
+    cfg.portal_gateway = "west";
+    auto named = flow_for(cfg);
+    CHECK(named->run_direct({"alice", "secret123"}, nullptr, &err));
+}
+
+TEST(clientflow, second_factor_is_asked_for_and_answered) {
+    FakeGlobalProtect server;
+    server.gateway_challenge = "js";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    std::vector<std::string> prompts;
+    cfg.ask = [&](const std::string& prompt) {
+        prompts.push_back(prompt);
+        return std::optional<std::string>(server.otp);
+    };
+    auto flow = flow_for(cfg);
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    REQUIRE(prompts.size() == 1);
+    CHECK_EQ(prompts[0], std::string("Enter the \"code\""));
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 2);
+    CHECK_EQ(server.last("/ssl-vpn/login.esp").field("inputStr"), std::string("gateway-step"));
+    CHECK_EQ(server.last("/ssl-vpn/login.esp").field("passwd"), server.otp);
+}
+
+TEST(clientflow, second_factor_failures_are_explained) {
+    FakeGlobalProtect server;
+    server.gateway_challenge = "xml";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    std::string err;
+
+    CHECK(!flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));  // nobody to ask
+    CHECK(err.find("Enter the code & press OK") != std::string::npos);
+
+    cfg.ask = [](const std::string&) { return std::optional<std::string>(); };
+    CHECK(!flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("no answer") != std::string::npos);
+
+    cfg.ask = [](const std::string&) { return std::optional<std::string>("000000"); };
+    CHECK(!flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("invalid username or password") != std::string::npos);
+    CHECK(err.find("000000") == std::string::npos);
+}
+
+TEST(clientflow, portal_one_time_code_is_not_replayed_to_the_gateway) {
+    FakeGlobalProtect server;
+    server.portal_challenge = "html";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    cfg.ask = [&](const std::string&) { return std::optional<std::string>(server.otp); };
+    auto flow = flow_for(cfg);
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK_EQ(server.count("/ssl-vpn/prelogin.esp"), 1);  // asked how to sign in
+    const auto login = server.last("/ssl-vpn/login.esp");
+    CHECK_EQ(login.field("passwd"), std::string("secret123"));
+    CHECK(!login.has("inputStr"));
+}
+
+TEST(clientflow, a_new_run_does_not_carry_on_an_old_http_session) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    std::string err;
+    // Fails after the portal has set its session cookie.
+    CHECK(!flow_for(cfg)->run_direct({"alice", "wrong-pass"}, nullptr, &err));
+    CHECK(server.last("/global-protect/getconfig.esp").headers.count("cookie") == 1);
+    auto flow = flow_for(cfg);
+    CHECK(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(server.last("/global-protect/prelogin.esp").headers.count("cookie") == 0);
+    flow->stop();  // logging out leaves no cookies on disk
+    FILE* jar = std::fopen((cfg.cookie_dir + "/cookies.txt").c_str(), "r");
+    REQUIRE(jar != nullptr);
+    CHECK(std::fgetc(jar) == EOF);
+    std::fclose(jar);
+}
+
+TEST(clientflow, wrong_password_is_reported_without_leaking_it) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    CHECK(!flow->run_direct({"alice", "wrong-pass"}, nullptr, &err));
+    CHECK(err.find("invalid username or password") != std::string::npos);
     CHECK(err.find("wrong-pass") == std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 1);  // no automatic retry
+    CHECK_EQ(server.count("/ssl-vpn/getconfig.esp"), 0);
+}
+
+TEST(clientflow, saml_server_needs_browser_auth) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    CHECK(!flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("--browser-auth") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 0);  // the password stayed here
+}
+
+// ---------------------------------------------------------------------------
+// The session
+// ---------------------------------------------------------------------------
+
+TEST(clientflow, expired_session_stops_checks_and_is_reported) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    server.expire_session = true;
+    CHECK(wait_until([&] { return flow->session_expired(); }));
+    CHECK_EQ(flow->check_failures(), 1);
+    CHECK(flow->last_check_error().find("expired") != std::string::npos);
+    flow->stop();
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 0);  // nothing left to log out of
+}
+
+TEST(clientflow, failed_checks_are_reported_and_retried) {
+    FakeGlobalProtect server;
+    server.hip_needed = true;
+    REQUIRE(server.start());
+    TempDir dir;
+    server.fail_checks = true;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(wait_until([&] { return flow->check_failures() >= 1; }));
+    CHECK(!flow->session_expired());
+    CHECK(!flow->hip_report_needed());
+    server.fail_checks = false;
+    CHECK(wait_until([&] { return flow->session_checks() >= 1; }));
+    CHECK(flow->hip_report_needed());
+}
+
+TEST(clientflow, a_session_that_cannot_be_used_is_logged_out) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    std::string err;
+
+    server.fail_getconfig = true;
+    CHECK(!flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("No IP pool left") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 1);
+
+    server.fail_getconfig = false;
+    cfg.want_tunnel = true;
+    auto record = std::make_shared<TunnelRecord>();
+    record->refuse = true;
+    auto flow = flow_for(cfg);
+    CHECK(!flow->run_direct({"alice", "secret123"}, backend(record), &err));
+    CHECK(err.find("handshake failed") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 2);
+    flow.reset();
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 2);
 }
 
 TEST(clientflow, posture_failure_aborts_before_any_gateway_traffic) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
     cfg.posture_check.program = "/bin/false";  // always exits 1
-    cfg.want_tunnel = false;
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
     std::string err;
-    CHECK(!flow->run_direct(
-        {"alice", "x"}, [] { return std::unique_ptr<tunnel::TunnelTransport>(nullptr); }, &err));
+    CHECK(!flow_for(cfg)->run_direct({"alice", "x"}, nullptr, &err));
     CHECK(err.find("posture") != std::string::npos);
-    CHECK_EQ(gw.totals(), 0);  // fail closed: nothing reached the gateway
+    CHECK_EQ(server.total(), 0);  // fail closed: nothing reached the gateway
 }
 
 TEST(clientflow, missing_tunnel_backend_reports_clearly) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);  // want_tunnel stays true
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.want_tunnel = true;
     std::string err;
-    CHECK(!flow->run_direct(
+    CHECK(!flow_for(cfg)->run_direct(
         {"alice", "x"}, [] { return std::unique_ptr<tunnel::TunnelTransport>(nullptr); }, &err));
     CHECK(err.find("--no-tunnel") != std::string::npos);
-    CHECK_EQ(gw.totals(), 0);  // no credentials for a session that cannot start
+    CHECK_EQ(server.total(), 0);  // no credentials for a session that cannot start
 }
 
-TEST(clientflow, no_tunnel_mode_stops_at_endpoint) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.want_tunnel = false;
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+TEST(clientflow, can_reconnect_after_stop_and_refuses_a_second_session) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.check_interval_s = 300;
+    auto flow = flow_for(cfg);
     std::string err;
-    CHECK(flow->run_direct(
-        {"alice", "x"}, [] { return std::unique_ptr<tunnel::TunnelTransport>(nullptr); }, &err));
-    CHECK_EQ(flow->tunnel_endpoint(), gw.base_url() + "/tunnel/start?proto=ipsec");
+    CHECK(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(!flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("already active") != std::string::npos);
     CHECK(flow->metadata() == nullptr);  // no tunnel client was created
+    const auto t0 = std::chrono::steady_clock::now();
+    flow->stop();  // must not sleep out the check interval
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+    CHECK(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    flow.reset();  // destroying a reconnected flow must not abort
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 2);
+}
+
+TEST(clientflow, metadata_stays_readable_after_stop) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.want_tunnel = true;
+    auto record = std::make_shared<TunnelRecord>();
+    record->metadata_xml = "<tunnel-info><user>alice</user></tunnel-info>";
+    auto flow = flow_for(cfg);
+    std::string err;
+    CHECK(flow->run_direct({"alice", "secret123"}, backend(record), &err));
     flow->stop();
+    REQUIRE(flow->metadata() != nullptr);
+    CHECK_EQ(flow->metadata()->user, std::string("alice"));
+    CHECK(!flow->tunnel_endpoint().empty());
 }
 
 // ---------------------------------------------------------------------------
-// Browser/IdP auth flow (one-shot callback listener, H-1)
+// Browser (SAML) sign-in
 // ---------------------------------------------------------------------------
 
-namespace {
-
-// Simulated GP browser plugin: POSTs the payload to the callback URL.
-bool post_to_callback(const std::string& callback_url, const std::string& payload) {
-    std::string host = "127.0.0.1";
-    uint16_t port = 0;
-    std::string path;
-    // http://127.0.0.1:PORT/<token>
-    auto scheme_end = callback_url.find("://");
-    size_t rest = scheme_end + 3;
-    auto colon = callback_url.rfind(':');
-    auto slash = callback_url.find('/', rest);
-    if (colon != std::string::npos && (slash == std::string::npos || colon < slash)) {
-        host = callback_url.substr(rest, colon - rest);
-        port = static_cast<uint16_t>(std::atoi(callback_url.c_str() + colon + 1));
-    }
-    path = (slash == std::string::npos) ? "/" : callback_url.substr(slash);
-
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0)
-        return false;
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    bool ok = ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0;
-    if (ok) {
-        std::string req = "POST " + path +
-                          " HTTP/1.1\r\nHost: 127.0.0.1\r\n"
-                          "Content-Type: application/octet-stream\r\n"
-                          "Content-Length: " +
-                          std::to_string(payload.size()) +
-                          "\r\n"
-                          "Connection: close\r\n\r\n" +
-                          payload;
-        gp::net::send_all(fd, req.data(), req.size());
-    }
-    // Drain the response (best effort).
-    char tmp[4096];
-    while (::recv(fd, tmp, sizeof(tmp), 0) > 0) {
-    }
-    ::close(fd);
-    return ok;
+TEST(clientflow, browser_sign_in_delivered_to_the_callback_listener) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    std::string location;
+    REQUIRE(flow->run_browser_auth(
+        nullptr,
+        [&](const ClientFlow::SignInPage& page) {
+            CHECK(page.default_browser);
+            CHECK(page.callback_url.rfind("http://127.0.0.1:", 0) == 0);
+            // The one-shot page sends the browser to the identity provider.
+            const size_t colon = page.auth_page_url.rfind(':');
+            const size_t slash = page.auth_page_url.find('/', colon);
+            location = gp::testnet::http_roundtrip(
+                "127.0.0.1",
+                static_cast<uint16_t>(std::atoi(page.auth_page_url.c_str() + colon + 1)), "GET",
+                page.auth_page_url.substr(slash));
+            CHECK(post_to_callback(page.callback_url, good_link()));
+        },
+        &err));
+    CHECK(location.find("Location: https://idp.example.com/sso?SAMLRequest=abc") !=
+          std::string::npos);
+    const auto login = server.last("/ssl-vpn/login.esp");
+    CHECK_EQ(login.field("user"), std::string("alice"));
+    CHECK_EQ(login.field("prelogin-cookie"), std::string(FakeGlobalProtect::kPreloginCookie));
+    CHECK(!login.has("passwd"));
+    CHECK_EQ(server.last("/ssl-vpn/prelogin.esp").field("default-browser"), std::string("4"));
 }
 
-}  // namespace
-
-TEST(clientflow, browser_auth_flow_end_to_end) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.browser_auth = true;
-    cfg.security.callback_timeout = std::chrono::seconds(3);
-
-    auto h = std::make_shared<std::unique_ptr<FakeTransport>>(std::make_unique<FakeTransport>());
-    FakeTransport* raw = h->get();
-    ClientFlow::TransportFactory factory =
-        [h]() mutable -> std::unique_ptr<tunnel::TunnelTransport> {
-        return std::unique_ptr<tunnel::TunnelTransport>(std::move(*h));
+TEST(clientflow, browser_sign_in_pasted_by_the_user) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "POST";
+    server.default_browser = false;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    std::optional<std::string> pasted;
+    cfg.poll_sign_in_link = [&pasted] {
+        auto link = pasted;
+        pasted.reset();
+        return link;
     };
+    auto flow = flow_for(cfg);
+    std::string err;
+    std::string served;
+    bool default_browser = true;
+    REQUIRE(flow->run_browser_auth(
+        nullptr,
+        [&](const ClientFlow::SignInPage& page) {
+            default_browser = page.default_browser;
+            const size_t colon = page.auth_page_url.rfind(':');
+            const size_t slash = page.auth_page_url.find('/', colon);
+            served = gp::testnet::http_roundtrip(
+                "127.0.0.1",
+                static_cast<uint16_t>(std::atoi(page.auth_page_url.c_str() + colon + 1)), "GET",
+                page.auth_page_url.substr(slash));
+            pasted = good_link();
+        },
+        &err));
+    CHECK(!default_browser);
+    // The POST binding: our own page, submitting the gateway's fields.
+    CHECK(served.find("action=\"https://idp.example.com/sso/post\"") != std::string::npos);
+    CHECK(served.find("name=\"RelayState\" value=\"r&amp;1\"") != std::string::npos);
+}
 
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+TEST(clientflow, browser_portal_cookie_spares_a_second_sign_in) {
+    FakeGlobalProtect server;
+    server.portal_saml = "REDIRECT";
+    server.gateway_saml = "REDIRECT";
+    server.portal_hands_out_cookie = true;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    auto flow = flow_for(cfg);
+    std::string err;
+    int sign_ins = 0;
+    REQUIRE(flow->run_browser_auth(nullptr, browser(good_link(), &sign_ins), &err));
+    CHECK_EQ(sign_ins, 1);
+    CHECK_EQ(server.count("/ssl-vpn/prelogin.esp"), 0);
+    const auto login = server.last("/ssl-vpn/login.esp");
+    CHECK_EQ(login.field("portal-userauthcookie"), std::string(FakeGlobalProtect::kPortalCookie));
+    CHECK(!login.has("passwd"));
+}
 
-    std::mutex mu;
-    std::condition_variable cv;
-    std::string callback_url;
-    bool ready = false;
-    bool run_ok = false;
-    std::string run_err;
-    std::thread runner([&] {
-        run_ok = flow->run_browser_auth(
-            factory,
-            [&](const std::string&, const std::string& cb_url) {
-                std::lock_guard lk(mu);
-                callback_url = cb_url;
-                ready = true;
-                cv.notify_all();
-            },
-            &run_err);
-    });
-
-    {
-        std::unique_lock lk(mu);
-        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready; }));
+TEST(clientflow, browser_gateway_sign_in_when_the_portal_cookie_is_not_enough) {
+    for (const bool hands_out : {false, true}) {
+        FakeGlobalProtect server;
+        server.portal_saml = "REDIRECT";
+        server.gateway_saml = "REDIRECT";
+        server.portal_hands_out_cookie = hands_out;
+        server.gateway_refuses_portal_cookie = true;
+        REQUIRE(server.start());
+        TempDir dir;
+        ClientConfig cfg = make_cfg(server, dir);
+        cfg.use_portal = true;
+        auto flow = flow_for(cfg);
+        std::string err;
+        int sign_ins = 0;
+        REQUIRE(flow->run_browser_auth(nullptr, browser(good_link(), &sign_ins), &err));
+        CHECK_EQ(sign_ins, 2);
+        CHECK_EQ(server.count("/ssl-vpn/prelogin.esp"), 1);
+        CHECK_EQ(server.count("/ssl-vpn/login.esp"), hands_out ? 2 : 1);
     }
-    REQUIRE(!callback_url.empty());
-    CHECK(callback_url.rfind("http://127.0.0.1:", 0) == 0);
+}
 
-    // The GP plugin posts "globalprotectcallback:<payload>".
-    CHECK(post_to_callback(callback_url, "globalprotectcallback:SAML-PAYLOAD-42"));
-
-    runner.join();
-    if (!run_ok)
-        std::cerr << "run_browser_auth failed: " << run_err << "\n";
-    CHECK(run_ok);
-
-    // The payload reached the gateway exactly once, in the configured field.
-    {
-        std::lock_guard lk(gw.mu);
-        CHECK_EQ(gw.login_posts, 1);
-        CHECK(gw.last_login_body.find("SAMLResponse=") != std::string::npos);
-        CHECK(gw.last_login_body.find("SAML-PAYLOAD-42") != std::string::npos);
-    }
-    CHECK_EQ(flow->tunnel_endpoint(), gw.base_url() + "/tunnel/start?proto=ipsec");
-    CHECK(raw->connect_calls == 1);
-    flow->stop();
+TEST(clientflow, browser_auth_against_a_password_server_is_explained) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    CHECK(!flow->run_browser_auth(nullptr, nullptr, &err));
+    CHECK(err.find("--password-on-stdin") != std::string::npos);
 }
 
 TEST(clientflow, browser_auth_rejects_payload_without_marker) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.browser_auth = true;
-    cfg.want_tunnel = false;
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    auto flow = flow_for(make_cfg(server, dir));
+    std::string err;
+    CHECK(!flow->run_browser_auth(nullptr, browser("attacker-injected-junk"), &err));
+    CHECK(err.find("globalprotectcallback") != std::string::npos);
+    CHECK(err.find("attacker-injected-junk") == std::string::npos);
+    // No login traffic happened at all.
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 0);
+}
 
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-
-    std::mutex mu;
-    std::condition_variable cv;
-    std::string callback_url;
-    bool ready = false;
-    std::thread runner([&] {
-        flow->run_browser_auth(nullptr, [&](const std::string&, const std::string& cb_url) {
-            std::lock_guard lk(mu);
-            callback_url = cb_url;
-            ready = true;
-            cv.notify_all();
-        });
-    });
-
-    {
-        std::unique_lock lk(mu);
-        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready; }));
+TEST(clientflow, browser_auth_honours_the_redirect_allowlist) {
+    for (const char* method : {"REDIRECT", "POST"}) {
+        FakeGlobalProtect server;
+        server.gateway_saml = method;
+        REQUIRE(server.start());
+        TempDir dir;
+        ClientConfig cfg = make_cfg(server, dir);
+        cfg.security.allowed_redirect_hosts = {"login.example.org"};
+        auto flow = flow_for(cfg);
+        std::string err;
+        bool shown = false;
+        CHECK(!flow->run_browser_auth(
+            nullptr, [&](const ClientFlow::SignInPage&) { shown = true; }, &err));
+        CHECK(!shown);
+        CHECK(err.find("--allow-redirect-host") != std::string::npos);
+        CHECK(err.find("SAMLRequest=abc") == std::string::npos);
     }
-    REQUIRE(!callback_url.empty());
-    CHECK(post_to_callback(callback_url, "attacker-injected-junk"));
+}
 
-    runner.join();
-    // No login traffic happened at all: the payload never reached the gateway.
-    {
-        std::lock_guard lk(gw.mu);
-        CHECK_EQ(gw.login_posts, 0);
-    }
+TEST(clientflow, interrupted_cancels_the_browser_wait) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.security.callback_timeout = std::chrono::seconds(60);
+    auto interrupt = std::make_shared<std::atomic<bool>>(false);
+    cfg.interrupted = [interrupt] { return interrupt->load(); };
+    auto flow = flow_for(cfg);
+    std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(!flow->run_browser_auth(
+        nullptr, [&](const ClientFlow::SignInPage&) { interrupt->store(true); }, &err));
+    CHECK(err.find("interrupted") != std::string::npos);
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
+}
+
+TEST(clientflow, gui_program_runs_alongside_the_callback_wait) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    const std::string script = dir.path + "/gui.sh", pid_file = dir.path + "/gui.pid";
+    FILE* f = std::fopen(script.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fprintf(f, "#!/bin/sh\nread url\necho $$ > %s\nexec sleep 60\n", pid_file.c_str());
+    std::fclose(f);
+    REQUIRE(::chmod(script.c_str(), 0700) == 0);
+
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.gui_program = script;
+    cfg.security.callback_timeout = std::chrono::seconds(10);
+    auto flow = flow_for(cfg);
+    std::string err;
+    int pid = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(flow->run_browser_auth(
+        nullptr,
+        [&](const ClientFlow::SignInPage& page) {
+            // Ready while the GUI still runs: deliver once it has started.
+            for (int i = 0; i < 100 && pid == 0; ++i) {
+                if (FILE* p = std::fopen(pid_file.c_str(), "r")) {
+                    if (std::fscanf(p, "%d", &pid) != 1)
+                        pid = 0;
+                    std::fclose(p);
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            CHECK(post_to_callback(page.callback_url, good_link()));
+        },
+        &err));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(8));
+    REQUIRE(pid > 0);
+    CHECK(::kill(pid, 0) != 0);  // the GUI was stopped once authentication ended
 }
 
 // ---------------------------------------------------------------------------
@@ -784,249 +928,71 @@ TEST(clientflow, trace_off_by_default_and_format_joins) {
              std::string("http: GET /x -> HTTP 200"));
 }
 
-TEST(clientflow, trace_covers_full_process) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
+TEST(clientflow, trace_covers_full_process_without_secrets) {
+    FakeGlobalProtect server;
+    server.portal_hands_out_cookie = true;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    cfg.want_tunnel = true;
+    auto record = std::make_shared<TunnelRecord>();
+    record->metadata_xml = "<tunnel-info><user>alice</user></tunnel-info>";
     TraceCapture tr;
-
-    auto h = std::make_shared<std::unique_ptr<FakeTransport>>(std::make_unique<FakeTransport>());
-    FakeTransport* raw = h->get();
-    raw->metadata_xml =
-        "<tunnel-info><user user-expires=\"2030-01-01T00:00:00Z\">alice</user></tunnel-info>";
-    ClientFlow::TransportFactory factory =
-        [h]() mutable -> std::unique_ptr<tunnel::TunnelTransport> {
-        return std::unique_ptr<tunnel::TunnelTransport>(std::move(*h));
-    };
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+    auto flow = flow_for(cfg);
     std::string err;
-    CHECK(flow->run_direct({"alice", "secret123"}, factory, &err));
+    REQUIRE(flow->run_direct({"traceuser", "secret123"}, backend(record), &err));
+    CHECK(wait_until([&] { return flow->session_checks() >= 1; }));
     flow->stop();
 
-    // Every stage of the process is visible in order.
     const char* needles[] = {
-        "flow: direct auth for user 'alice'",
+        "flow: direct auth for user 'traceuser'",
         "flow: prelogin",
-        "http: GET /sslvpnd/prelogin.xml -> HTTP 200",
-        "prelogin: session established",
-        "cookies: stored 'IKEY'",
+        "http: POST /global-protect/prelogin.esp",
+        "prelogin: portal asks for a password",
+        "cookies: stored 'PHPSESSID'",
+        "portal: 1 gateway(s) listed",
+        "flow: using gateway 127.0.0.1:",
         "flow: login",
-        "login: form discovered (1 hidden fields)",
-        "login: submitting credentials to /sslvpn-login",
-        "http: POST /sslvpn-login (3 fields) -> HTTP 200",
-        "login: accepted (HTTP 200)",
+        "login: accepted",
         "flow: connect",
-        "connect: portal form discovered (1 hidden fields)",
-        "connect: posting portal form to /tunnel/start",
         "connect: tunnel endpoint = ",
         "flow: tunnel connect: ",
         "tunnel: connecting to ",
-        "tunnel: session user 'alice'",
-        "flow: session extension loop started (every 1s)",
+        "flow: session check loop started (every 1s)",
+        "session check: ok",
+        "logout: done",
         "flow: stopped after",
     };
     for (const char* n : needles)
         CHECK(tr.any_contains(n));
+    // M-3: no password, credential field, or cookie value in any line.
+    for (const char* secret : {"secret123", "passwd", "authcookie=", FakeGlobalProtect::kAuthCookie,
+                               FakeGlobalProtect::kPortalCookie, FakeGlobalProtect::kSessionCookie})
+        CHECK(!tr.any_contains(secret));
 }
 
-TEST(clientflow, trace_never_contains_credentials_or_cookies) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
+TEST(clientflow, trace_never_contains_the_sign_in_link) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
     TraceCapture tr;
-
-    auto h = std::make_shared<std::unique_ptr<FakeTransport>>(std::make_unique<FakeTransport>());
-    FakeTransport* raw = h->get();
-    ClientFlow::TransportFactory factory =
-        [h]() mutable -> std::unique_ptr<tunnel::TunnelTransport> {
-        return std::unique_ptr<tunnel::TunnelTransport>(std::move(*h));
-    };
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
+    auto flow = flow_for(make_cfg(server, dir));
     std::string err;
-    CHECK(flow->run_direct({"traceuser", "Sup3rS3cret-Pw!"}, factory, &err));
-    flow->stop();
-    CHECK(raw->connect_calls == 1);
-
-    // M-3: no line may carry the password, a form-encoded credential field,
-    // the session id (IKEY value), or any cookie VALUE. Names are fine.
-    const char* forbidden[] = {"Sup3rS3cret-Pw!", "password=", "TESTIKEY", "sess1"};
-    {
-        std::vector<std::string> snapshot;
-        {
-            std::lock_guard lk(tr.mu);
-            snapshot = tr.lines;
-        }
-        REQUIRE(!snapshot.empty());
-        for (const auto& line : snapshot) {
-            for (const char* f : forbidden)
-                CHECK(line.find(f) == std::string::npos);
-        }
-    }
-}
-
-TEST(clientflow, trace_never_contains_callback_payload) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    auto dir = unique_cookie_dir();
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.browser_auth = true;
-    cfg.security.callback_timeout = std::chrono::seconds(3);
-    TraceCapture tr;
-
-    auto h = std::make_shared<std::unique_ptr<FakeTransport>>(std::make_unique<FakeTransport>());
-    ClientFlow::TransportFactory factory =
-        [h]() mutable -> std::unique_ptr<tunnel::TunnelTransport> {
-        return std::unique_ptr<tunnel::TunnelTransport>(std::move(*h));
-    };
-
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-
-    std::mutex mu;
-    std::condition_variable cv;
-    std::string callback_url;
-    bool ready = false;
-    std::thread runner([&] {
-        flow->run_browser_auth(factory, [&](const std::string&, const std::string& cb_url) {
-            std::lock_guard lk(mu);
-            callback_url = cb_url;
-            ready = true;
-            cv.notify_all();
-        });
-    });
-
-    {
-        std::unique_lock lk(mu);
-        CHECK(cv.wait_for(lk, std::chrono::seconds(5), [&] { return ready; }));
-    }
-    REQUIRE(!callback_url.empty());
-
-    CHECK(post_to_callback(callback_url, "globalprotectcallback:SAML-TRACE-PAYLOAD-X9"));
-    runner.join();
+    const std::string link = good_link();
+    REQUIRE(flow->run_browser_auth(nullptr, browser(link), &err));
     flow->stop();
 
     // The browser-auth stages are traced...
     CHECK(tr.any_contains("flow: browser auth: callback listener on 127.0.0.1:"));
-    CHECK(tr.any_contains("flow: browser auth: instructions page on 127.0.0.1:"));
+    CHECK(tr.any_contains("flow: browser auth: sign-in page on 127.0.0.1:"));
     CHECK(tr.any_contains("callback: delivered ("));
-    CHECK(
-        tr.any_contains("saml_login: posting callback payload to /sslvpn-login as 'SAMLResponse'"));
-    // ...but the payload itself never is (M-3).
-    {
-        std::vector<std::string> snapshot;
-        {
-            std::lock_guard lk(tr.mu);
-            snapshot = tr.lines;
-        }
-        for (const auto& line : snapshot)
-            CHECK(line.find("SAML-TRACE-PAYLOAD-X9") == std::string::npos);
-    }
-}
-
-TEST(clientflow, can_reconnect_after_stop_and_refuses_a_second_session) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
-    cfg.want_tunnel = false;
-    cfg.session_extend_interval_s = 300;
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-    std::string err;
-    CHECK(flow->run_direct({"alice", "x"}, nullptr, &err));
-    CHECK(!flow->run_direct({"alice", "x"}, nullptr, &err));
-    CHECK(err.find("already active") != std::string::npos);
-    const auto t0 = std::chrono::steady_clock::now();
-    flow->stop();  // must not sleep out the renewal interval
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
-    CHECK(flow->run_direct({"alice", "x"}, nullptr, &err));
-    flow.reset();  // destroying a reconnected flow must not abort
-}
-
-TEST(clientflow, metadata_stays_readable_after_stop) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-    std::string err;
-    CHECK(flow->run_direct(
-        {"alice", "x"},
-        [] {
-            auto t = std::make_unique<FakeTransport>();
-            t->metadata_xml = "<tunnel-info><user>alice</user></tunnel-info>";
-            return std::unique_ptr<tunnel::TunnelTransport>(std::move(t));
-        },
-        &err));
-    flow->stop();
-    REQUIRE(flow->metadata() != nullptr);
-    CHECK_EQ(flow->metadata()->user, std::string("alice"));
-}
-
-TEST(clientflow, interrupted_cancels_the_browser_wait) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
-    cfg.browser_auth = true;
-    cfg.want_tunnel = false;
-    auto interrupt = std::make_shared<std::atomic<bool>>(false);
-    cfg.interrupted = [interrupt] { return interrupt->load(); };
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-    std::string err;
-    const auto t0 = std::chrono::steady_clock::now();
-    CHECK(!flow->run_browser_auth(
-        nullptr, [&](const std::string&, const std::string&) { interrupt->store(true); }, &err));
-    CHECK(err.find("interrupted") != std::string::npos);
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5));
-}
-
-TEST(clientflow, gui_program_runs_alongside_the_callback_wait) {
-    GatewayFixture gw;
-    REQUIRE(gw.start());
-    const std::string dir = unique_cookie_dir();
-    const std::string script = dir + ".gui", pid_file = dir + ".pid";
-    FILE* f = std::fopen(script.c_str(), "w");
-    REQUIRE(f != nullptr);
-    std::fprintf(f, "#!/bin/sh\nread url\necho $$ > %s\nexec sleep 60\n", pid_file.c_str());
-    std::fclose(f);
-    REQUIRE(::chmod(script.c_str(), 0700) == 0);
-
-    ClientConfig cfg = make_cfg(gw, dir);
-    cfg.browser_auth = true;
-    cfg.want_tunnel = false;
-    cfg.gui_program = script;
-    cfg.security.callback_timeout = std::chrono::seconds(10);
-    auto flow = ClientFlow::create(cfg, nullptr);
-    REQUIRE(flow != nullptr);
-    std::string err;
-    int pid = 0;
-    const auto t0 = std::chrono::steady_clock::now();
-    CHECK(flow->run_browser_auth(
-        nullptr,
-        [&](const std::string&, const std::string& callback_url) {
-            // Ready while the GUI still runs: deliver once it has started.
-            for (int i = 0; i < 100 && pid == 0; ++i) {
-                if (FILE* p = std::fopen(pid_file.c_str(), "r")) {
-                    if (std::fscanf(p, "%d", &pid) != 1)
-                        pid = 0;
-                    std::fclose(p);
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            }
-            CHECK(post_to_callback(callback_url, "globalprotectcallback:P"));
-        },
-        &err));
-    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(8));
-    REQUIRE(pid > 0);
-    CHECK(::kill(pid, 0) != 0);  // the GUI was stopped once authentication ended
-    ::unlink(script.c_str());
-    ::unlink(pid_file.c_str());
+    CHECK(tr.any_contains("flow: browser auth: signed in ("));
+    // ...but neither the link nor what it carries (M-3).
+    CHECK(!tr.any_contains(link.substr(22, 40)));
+    CHECK(!tr.any_contains(FakeGlobalProtect::kPreloginCookie));
+    CHECK(!tr.any_contains("SAMLRequest=abc"));
 }
 
 int main() {

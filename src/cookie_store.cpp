@@ -551,6 +551,13 @@ bool Store::remove(const std::string& domain, const std::string& name) {
     return removed;
 }
 
+void Store::clear() {
+    if (cookies_.empty())
+        return;
+    cookies_.clear();
+    save(nullptr);
+}
+
 bool Store::save(std::string* err) const {
     std::string content;
     for (const auto& c : cookies_) {

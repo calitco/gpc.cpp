@@ -81,6 +81,9 @@ class Store {
     // Remove all entries with (domain, name). Returns true if anything removed.
     bool remove(const std::string& domain, const std::string& name);
 
+    // Remove every cookie, here and on disk.
+    void clear();
+
     size_t size() const { return cookies_.size(); }
     const std::string& dir_path() const { return dir_; }
 

@@ -1,5 +1,17 @@
 # gpc-cpp
 
+A GlobalProtect client core in C++: portal and gateway sign-in (password,
+second factor, or SAML through your browser), the tunnel configuration and the
+session around it. It has no tunnel data plane yet, and it has **not been
+tested against a real GlobalProtect deployment** (see "Notes & limitations").
+
+```sh
+# Portal, password; a second factor is asked for if the server wants one.
+gpclient --portal vpn.example.com --user alice --password-on-stdin --no-tunnel
+# SAML sign-in in your browser.
+gpclient --portal vpn.example.com --browser-auth --no-tunnel
+```
+
 ## Opt-in switches (all lenient behavior is OFF by default)
 
 | Switch | Effect | Default |
@@ -8,7 +20,7 @@
 | `--pin-cert <sha256-hex>` | Require the gateway leaf cert to match this fingerprint *in addition to* chain validation. | unset |
 | `--ca-bundle <path>` | Verify against this PEM bundle instead of system paths (fail closed if unreadable). | unset |
 | `--allow-remote-callback` | Permit the auth page server to bind a non-loopback address. | off |
-| `--allow-redirect-host <host>` | Add host to the redirect allowlist (repeatable). | empty (any http/https host) |
+| `--allow-redirect-host <host>` | Add host to the redirect allowlist (repeatable); the SAML sign-in URL must be on it. | empty (any http/https host) |
 | `--max-callback-payload <bytes>` | Callback payload cap (default 1 MiB). | 1048576 |
 | `--callback-timeout-ms <ms>` | Overall callback deadline (default 300000). | 300000 |
 | `--http-connect-timeout-s` / `--http-total-timeout-s` | HTTP timeouts (defaults 10/60 s). | 10 / 60 |
@@ -60,7 +72,8 @@ clang-format 23 (the config uses the `UseTab` key, which older releases call
 include/gp/  public headers (options, cert policy, auth server, callback
              listener, secrets, service key, http client, cookie store,
              html utils, ws, aead, json/xml parsers, service daemon,
-             gateway client, tunnel client, client flow)
+             GlobalProtect wire formats, gateway client, tunnel client,
+             client flow)
 src/         implementation + internal POSIX socket helpers (net_common.*)
 tests/       one binary per area + tiny assertion framework (test_framework.h)
 examples/    gp_auth_demo — wires the whole flow together
@@ -76,6 +89,13 @@ apps/        gpclient — end-to-end client binary (Wave H)
   section); because the same OpenSSL build also has a broken
   `X509_CRL_sign`, the CRL test helper builds its test CRLs with a manual
   DER construction. OCSP checking remains out of scope.
+- The GlobalProtect protocol is not published. The formats here follow what
+  OpenConnect and GlobalProtect-openconnect send and accept, and the client has
+  been run against OpenConnect's fake GlobalProtect server. It has not been run
+  against a real portal or gateway.
+- Not implemented: client certificates, HIP report submission (the client says
+  so when the gateway asks for one), and SAML for servers that do not allow
+  sign-in through the default browser (that needs an embedded web view).
 - No tunnel data-plane backend is compiled in this build. Upstream
   libopenconnect already speaks GlobalProtect; the reference project
   (`yuezk/GlobalProtect-openconnect`, public) layers seven small patches on
@@ -83,8 +103,8 @@ apps/        gpclient — end-to-end client binary (Wave H)
   see `implementation.plan.md` §5.2). Building and wrapping that patched
   library is deferred work, not a missing dependency. Until then `gpclient`
   refuses to start, before sending any credential, unless `--no-tunnel` is
-  given; with it, the client authenticates, obtains the tunnel endpoint and
-  keeps the portal session alive. A
+  given; with it, the client signs in, fetches the tunnel configuration and
+  watches the session. A
   production build injects a `TunnelTransport` implementation (see the tunnel
   layer section) — the security policy around it is fully implemented and
   tested either way.
@@ -119,44 +139,41 @@ GUI install side effects** (proprietary payload handling stays out of scope)
 and has **no tunnel data plane**. The gateway API client it pairs with is
 implemented below (`gp::gateway::GatewayClient`).
 
-## Gateway API client (`gp::gateway::GatewayClient`)
+## Portal and gateway client (`gp::gateway::GatewayClient`)
 
-The browser-less GlobalProtect portal flow, driven over the existing
-`HttpClient` (timeouts + size caps apply), `cookies::Store` (0700/0600
-enforced persistence), and the strict XML parser:
+One object talks to one server, which is a portal or a gateway, over the
+existing `HttpClient` (timeouts, size caps and TLS policy apply). The wire
+formats are pure functions in `gp::protocol`.
 
-1. **prelogin** — `GET /sslvpnd/prelogin.xml?server=<host>`; strict-XML
-   `<prelogin><session_id>…</session_id></prelogin>` (DOCTYPE rejected, so no
-   XXE); IKEY cookie ingested from Set-Cookie. Fails closed on any parse
-   error, non-200, or missing/empty session id.
-2. **login** — `GET /sslvpn-login` form discovery, then POST of the form's
-   hidden fields + `username`/`password` (URL-encoded) to its action.
-   Redirects are followed **manually** so cookies set on intermediate hops
-   are ingested before the next request; after the credential POST, redirects
-   are followed with GET so the password is transmitted exactly once.
-3. **connect** — `GET /portal/index.html?server=<host>&IKEY=<session_id>`,
-   parse the returned form, POST its hidden fields to the action. The tunnel
-   endpoint comes from the response's `Location` header (preferred) or a
-   `<form>` action in the 200 body.
-4. **extend_session** — re-POSTs the saved portal form to renew the session
-   TTL; 2xx/3xx counts as renewed. A login page, a redirect to it, or 401/403
-   means the session has expired: renewals stop and `gpclient` exits with an
-   error. Other failures are reported and retried.
+| Step | Request (POST) | Result |
+|---|---|---|
+| `prelogin` | `{global-protect,ssl-vpn}/prelogin.esp` | password or SAML sign-in |
+| `portal_config` | `global-protect/getconfig.esp` | gateway list, portal cookies |
+| `login` | `ssl-vpn/login.esp` | the authentication cookie |
+| `connect` | `ssl-vpn/getconfig.esp` | assigned address, tunnel URL |
+| `check_session` | `ssl-vpn/hipreportcheck.esp` | whether the cookie still works |
+| `logout` | `ssl-vpn/logout.esp` | the cookie is invalidated |
 
-A login page where a result is expected (a password field, or a form posting
-to the login path) is treated as a failed or lost authentication at every step.
+- **Second factor:** `portal_config` and `login` can answer with a challenge,
+  which servers send as XML, as JavaScript, or as JavaScript inside HTML. All
+  three are read.
+- **Lenient where servers are:** replies are parsed with the XML parser's
+  recovery mode (bare `&`, misnamed closing tags). DOCTYPE is still rejected,
+  and the size and depth limits still apply.
+- **Refusals:** HTTP 512 is a wrong password or a dead cookie. A refused cookie
+  marks the session as expired; other failures are reported and retried.
 
 Security properties:
 
-- Redirect `Location` values must stay on the gateway origin (root-relative,
-  or absolute with an identical scheme+host). Foreign hosts, protocol-relative
-  `//host`, and any other scheme fail closed — session cookies are never sent
-  to third parties.
-- Forms are parsed by a strict extractor: NUL bytes, size overflow, non-POST
-  methods (credentials would end up in the URL), non-root-relative actions
-  (`javascript:`, absolute URLs, …), and CR/LF/control characters in actions
-  or hidden values are all rejected. Only `type=hidden` inputs inside the
-  `<form>` element are collected; attribute entities are decoded.
+- https is required; plain http is accepted for loopback test servers only.
+- Requests that carry a password or cookie never follow a redirect. `prelogin`
+  follows redirects on the same origin only.
+- Secrets appear only in request bodies: not in URLs, traces or error strings.
+  Server messages are stripped of control characters, capped, and have the
+  secrets masked before they are quoted.
+- Gateway addresses listed by a portal must be a plain `host[:port]`.
+- HTTP cookies last one run: each sign-in starts a new HTTP session, and logout
+  empties the jar.
 - Set-Cookie values are parsed per RFC 6265 (Domain/Path/Expires/Max-Age/
   Secure/HttpOnly, host-only default) and control characters in names/values
   are rejected, so re-emitted `Cookie:` headers cannot inject other headers.
@@ -164,16 +181,6 @@ Security properties:
   the stored one. The jar defaults to `$XDG_RUNTIME_DIR/gpclient/cookies`
   (per user, cleared at logout), and a directory owned by another user is
   refused.
-- Credentials appear only in the login POST body; error strings never contain
-  username or password, and gateway-provided response bodies are not echoed
-  into errors (H-3/M-3 redaction discipline).
-
-**Scope boundaries.** The client authenticates and obtains the tunnel
-endpoint; it does **not** implement the IPsec/DTLS data plane. All tests run
-against a local loopback fixture gateway — real-gateway validation (including
-the final-endpoint extraction shapes) is still pending, as with the rest of
-this project. `GatewayConfig::connect_extra_fields` is an escape hatch for
-gateways whose portal form requires parameters beyond its hidden inputs.
 
 ## Tunnel layer (`gp::tunnel`)
 
@@ -187,6 +194,9 @@ backend:
 - **Endpoint validation** (`validate_tunnel_config`): https required (http only
   for `127.0.0.1` test servers), no embedded credentials, no control
   characters, proto must be `ipsec` or `dtls`. All failures are closed.
+- **The session cookie** handed to `TunnelTransport::connect` is the
+  `authcookie=…&portal=…&user=…` string libopenconnect accepts, so a backend
+  can pass it straight to `openconnect_set_cookie`.
 - **`CertPolicyCallback`** — the tunnel-level fix for finding C-1. A backend
   MUST route every presented certificate through it (the exact function a fixed
   OpenConnect `validate_peer_cert()` would call). The old shim returned "accept"
@@ -218,85 +228,82 @@ and client connect/reject/double-connect/RAII/concurrency.
 ## End-to-end client flow (`gp::client`) and `gpclient`
 
 The complete gpclient flow as a library (`ClientFlow`) plus the
-`apps/gpclient` binary. It composes every layer above: posture → gateway API →
-tunnel policy → session keep-alive.
-
-Direct-credentials flow:
+`apps/gpclient` binary. It composes every layer above: posture → sign-in →
+tunnel policy → session.
 
 ```
-gpclient --user alice --password-on-stdin        (password = one line on stdin)
+gpclient (--portal <host> | --gateway <host>)
   |
   v
 posture check            optional external program; non-zero exit stops the
   |                      flow BEFORE any credential or session traffic
   v
-prelogin                 GET /sslvpnd/prelogin.xml -> session id + IKEY cookie
+prelogin                 how does this server want you to sign in?
+  |
+  +-- password:          --password-on-stdin or --credentials-file; a second
+  |                      factor is asked for on stdin
+  +-- SAML:              --browser-auth (see below)
   |
   v
-login                    form discovery, then POST of credentials (sent exactly
-  |                      once; redirects followed manually so intermediate
-  |                      Set-Cookie headers are ingested first)
+[--portal only]          portal getconfig -> gateway list; the best-ranked one
+  |                      is used, or --portal-gateway <name|address>
   v
-connect                  portal form POST -> tunnel endpoint from Location
+gateway login            authentication cookie (portal cookies are handed on,
+  |                      so the gateway need not ask again)
+  v
+tunnel configuration     assigned address and tunnel URL
   |
   v
 tunnel                   TunnelClient: cert policy on every presented cert
   |                      (no backend in this build: refused before any
   |                      credential is sent, unless --no-tunnel)
   v
-session extension loop   re-POSTs the saved portal form every
-                         --extend-interval-s until Ctrl-C; RAII teardown
+session                  checked every --check-interval-s until Ctrl-C, then
+                         logged out
 ```
 
-Browser/IdP-auth flow (`--browser-auth`, no credentials involved):
+A session that was opened is also logged out when a later step fails.
+
+SAML sign-in (`--browser-auth`):
 
 ```
-gpclient --browser-auth
+prelogin                 the server gives a URL (REDIRECT) or a form (POST)
   |
-  +-> prelogin (as above)
   +-> start CallbackListener   127.0.0.1, one-shot token path (H-1)
-  +-> start AuthServer         local page, escaped HTML, validated redirect (H-2)
-  +-> [optional] --gui-program GUI host; its URL is delivered on stdin (H-3);
-  |     it runs while the callback is awaited and is stopped afterwards
+  +-> start AuthServer         one-shot local page that redirects to the URL, or
+  |                            submits the form (rebuilt and escaped, H-2)
+  +-> [optional] --gui-program GUI host; its URL is delivered on stdin (H-3)
   |
   v
-user authenticates in the browser/IdP; the GP plugin POSTs the payload to the
-one-shot callback URL (the token path is the only secret; wrong path -> 404,
-no payload -> 405, neither consuming the one-shot)
+you sign in              the browser ends at a globalprotectcallback: link
   |
   v
-payload must carry the "globalprotectcallback:" marker, else rejected
-  |
-  v
-saml_login(payload)      POSTed exactly once as a single form field to
-  |                      --callback-return-path; same-origin redirect policy;
-  |                      payload never appears in error strings
-  v
-connect -> tunnel -> session extension loop (same tail as the direct flow)
+the link reaches gpclient: paste it into the terminal (not echoed), or POST it
+to the callback URL (wrong path -> 404, no payload -> 405, neither consuming
+the one-shot)
 ```
+
+No handler for the `globalprotectcallback:` scheme is installed, so the browser
+cannot pass the link on by itself. Sign-in through the default browser also has
+to be allowed by the server's configuration; `gpclient` says when the server
+does not advertise it.
 
 Security properties:
 
-- Credentials come from stdin or a 0600 file, **never argv** (H-3); the
-  password is read once and never copied into error strings.
+- Credentials come from stdin or a 0600 file, **never argv** (H-3). Terminal
+  echo is off while a password, code or link is typed or pasted.
 - The browser-auth branch reuses the hardened one-shot callback listener and
-  auth page server; the optional GUI host receives its URL on stdin.
+  auth page server; `--allow-redirect-host` limits where it may send you.
 - The first Ctrl-C or SIGTERM cancels cleanly, including the browser wait; a
   second one kills the process.
 - Posture failure is fail-closed before any gateway traffic.
 - No static state: `ClientFlow` owns everything, so concurrent flows are safe.
 - `--verbose` (or `-v`) traces the whole process to stderr — stage transitions,
-  every HTTP hop (method, path, status, byte count), cookie names, certificate
-  decisions, session renewals. Trace lines are **metadata only** (M-3): never
-  credentials, cookie values, query strings carrying session tokens, or
-  callback payloads; `test_client_flow` enforces this for both auth flows.
+  every request (path, status, byte count), cookie names, certificate
+  decisions, session checks. Trace lines are **metadata only** (M-3): never
+  credentials, cookie values, query strings or sign-in links.
 
-**Scope boundaries.** `gpclient` authenticates, obtains the tunnel endpoint,
-and keeps the portal session alive; it does not implement the IPsec/DTLS data
-plane (see the tunnel layer section for the seam). All tests run against a
-local loopback fixture gateway: `test_client_flow` covers both flows end to
-end, credential handling (stdin/file/argv-refusal), posture fail-closed,
-payload marker rejection, cookie forwarding to the tunnel endpoint,
-`--no-tunnel` mode, and M-3 redaction of the `--verbose` trace.
-
-
+**Scope boundaries.** `gpclient` signs in, fetches the tunnel configuration and
+watches the session; it does not implement the IPsec/DTLS data plane (see the
+tunnel layer section for the seam). The tests run against a fake portal and
+gateway on loopback (`tests/gp_test_server.h`).

@@ -160,7 +160,7 @@ TunnelClient::~TunnelClient() {
     disconnect();
 }
 
-bool TunnelClient::connect(const TunnelConfig& cfg, const std::string& cookie_header,
+bool TunnelClient::connect(const TunnelConfig& cfg, const std::string& session_cookie,
                            std::string* err) {
     if (connected_) {
         if (err)
@@ -186,7 +186,7 @@ bool TunnelClient::connect(const TunnelConfig& cfg, const std::string& cookie_he
     metadata_error_.clear();
 
     bool ok = transport_->connect(
-        cfg, cookie_header,
+        cfg, session_cookie,
         [this](const PresentedCert& pc) -> bool {
             auto r = (*cert_cb_)(pc);
             decisions_.emplace_back(r.accept, r.reason);
