@@ -5,6 +5,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cstdio>
+
 #include "test_framework.h"
 
 using namespace gp::secrets;
@@ -109,6 +111,30 @@ TEST(secrets, redactor_never_leaks_raw_payload) {
     std::string out = r.redact(line);
     CHECK(out.find(payload) == std::string::npos);
     CHECK(out.find("[REDACTED]") != std::string::npos);
+}
+
+TEST(secret, overwrite_replaces_the_whole_file) {
+    const std::string path = "/tmp/gp_secret_test_trunc." + std::to_string(::getpid());
+    ::unlink(path.c_str());
+    CHECK(write_secret_file(path, "123456:45678\n", true));
+    CHECK(write_secret_file(path, "99:8080\n", true));
+    std::string got;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    REQUIRE(f != nullptr);
+    for (int c; (c = std::fgetc(f)) != EOF;)
+        got += static_cast<char>(c);
+    std::fclose(f);
+    CHECK_EQ(got, std::string("99:8080\n"));
+
+    // A symlink is refused, and its target left alone.
+    const std::string link = path + ".link";
+    ::unlink(link.c_str());
+    REQUIRE(::symlink(path.c_str(), link.c_str()) == 0);
+    CHECK(!write_secret_file(link, "x", true));
+    struct stat st{};
+    CHECK(::stat(path.c_str(), &st) == 0 && st.st_size == 8);
+    ::unlink(link.c_str());
+    ::unlink(path.c_str());
 }
 
 int main() {

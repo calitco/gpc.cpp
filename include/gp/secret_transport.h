@@ -27,8 +27,9 @@ bool argv_contains_secret(const std::vector<std::string>& args,
 bool spawn_with_stdin_secrets(const std::string& program, const std::vector<std::string>& args,
                               const std::vector<std::string>& secrets, std::string* err = nullptr);
 
-// Write `data` to `path` created 0600 (O_EXCL unless overwrite). The mode is
-// re-verified after writing; any mismatch fails the call.
+// Write `data` to `path` created 0600 (O_EXCL unless overwrite, which replaces
+// the contents). A symlink at `path` is refused. The mode is re-verified after
+// writing; any mismatch fails the call.
 bool write_secret_file(const std::string& path, const std::string& data, bool overwrite = false,
                        std::string* err = nullptr);
 
