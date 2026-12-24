@@ -261,8 +261,8 @@ gpclient --browser-auth
   |
   v
 user authenticates in the browser/IdP; the GP plugin POSTs the payload to the
-one-shot callback URL (the token path is the only secret; wrong path -> 404
-without consuming the one-shot)
+one-shot callback URL (the token path is the only secret; wrong path -> 404,
+no payload -> 405, neither consuming the one-shot)
   |
   v
 payload must carry the "globalprotectcallback:" marker, else rejected
