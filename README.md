@@ -134,7 +134,12 @@ enforced persistence), and the strict XML parser:
    endpoint comes from the response's `Location` header (preferred) or a
    `<form>` action in the 200 body.
 4. **extend_session** — re-POSTs the saved portal form to renew the session
-   TTL; 2xx/3xx counts as renewed.
+   TTL; 2xx/3xx counts as renewed. A login page, a redirect to it, or 401/403
+   means the session has expired: renewals stop and `gpclient` exits with an
+   error. Other failures are reported and retried.
+
+A login page where a result is expected (a password field, or a form posting
+to the login path) is treated as a failed or lost authentication at every step.
 
 Security properties:
 

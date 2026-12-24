@@ -111,6 +111,10 @@ class ClientFlow {
     const tunnel::SessionMetadata* metadata() const;  // valid after a successful run
     const std::string& tunnel_endpoint() const;       // valid after connect()
     int session_extensions() const;                   // successful renewals so far
+    int renewal_failures() const;                     // failed renewals so far
+    std::string last_renewal_error() const;
+    // The gateway no longer accepts the session; renewals have stopped.
+    bool session_expired() const;
 
    private:
     struct Impl;

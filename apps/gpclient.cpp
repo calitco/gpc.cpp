@@ -161,8 +161,21 @@ int main(int argc, char** argv) {
     }
     std::cout << "[gpclient] session active — press Ctrl-C to disconnect\n";
 
-    while (!g_stop)
+    int failures_shown = 0;
+    while (!g_stop && !flow->session_expired()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        const int failures = flow->renewal_failures();
+        if (failures != failures_shown && !flow->session_expired()) {
+            failures_shown = failures;
+            std::cerr << "gpclient: session renewal failed: " << flow->last_renewal_error()
+                      << "\n";
+        }
+    }
+    if (flow->session_expired()) {
+        std::cerr << "gpclient: the session has expired; run gpclient again to log in\n";
+        flow->stop();
+        return 1;
+    }
 
     std::cout << "\n[gpclient] shutting down (" << flow->session_extensions()
               << " session renewals)\n";
