@@ -4,6 +4,7 @@
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 
 #include "gp/cookie_store.h"
 #include "test_framework.h"
@@ -218,6 +219,104 @@ TEST(cookie_store, save_reenforces_0600_after_external_chmod) {
     CHECK(s.set(make_cookie("b", "example.com"), nullptr));
     CHECK_EQ(mode_of(dir + "/cookies.txt"), (mode_t)0600);
     rm_rf(dir);
+}
+
+using gp::cookies::parse_set_cookie;
+
+TEST(cookie_store, deleted_cookies_stay_deleted_after_reload) {
+    std::string dir = tmp_dir();
+    {
+        Store s = Store::open(dir, nullptr);
+        CHECK(s.set(*parse_set_cookie("SESS=live", "gw.test"), nullptr));
+        CHECK(s.set(*parse_set_cookie("SESS=deleted; Max-Age=0", "gw.test"), nullptr));
+        CHECK(s.set(*parse_set_cookie("T=1", "gw.test"), nullptr));
+        CHECK(s.remove("gw.test", "T"));
+    }
+    Store s = Store::open(dir, nullptr);
+    CHECK_EQ(s.size(), (size_t)0);
+    CHECK(s.for_request("gw.test", true).empty());
+    rm_rf(dir);
+}
+
+TEST(cookie_store, dates_in_any_rfc6265_form) {
+    for (const char* date : {"Thu, 01-Jan-1970 00:00:01 GMT", "Thu, 01 Jan 1970 00:00:01 GMT",
+                             "Thursday, 01-Jan-70 00:00:01 GMT", "Thu Jan  1 00:00:01 1970"}) {
+        auto c = parse_set_cookie(std::string("a=b; Expires=") + date, "h");
+        REQUIRE(c && c->expires.has_value());
+        CHECK(*c->expires <= std::chrono::system_clock::now());
+    }
+    CHECK(!parse_set_cookie("a=b; Expires=soon", "h")->expires.has_value());
+    // Max-Age wins even when Expires comes after it.
+    auto c = parse_set_cookie("a=b; Max-Age=60; Expires=Thu, 01 Jan 1970 00:00:01 GMT", "h");
+    CHECK(c->expires.has_value() && *c->expires > std::chrono::system_clock::now());
+}
+
+TEST(cookie_store, far_future_expiry_does_not_overflow) {
+    std::string dir = tmp_dir();
+    for (const char* attr : {"Expires=Fri, 31 Dec 9999 23:59:59 GMT", "Max-Age=99999999999999999999",
+                             "Max-Age=9223372036854775807"}) {
+        {
+            Store s = Store::open(dir, nullptr);
+            CHECK(s.set(*parse_set_cookie(std::string("F=1; ") + attr, "gw.test"), nullptr));
+            CHECK_EQ(s.for_request("gw.test", true).size(), (size_t)1);
+        }
+        Store s = Store::open(dir, nullptr);  // and after a reload
+        CHECK_EQ(s.for_request("gw.test", true).size(), (size_t)1);
+    }
+    rm_rf(dir);
+}
+
+TEST(cookie_store, path_match_ignores_the_query) {
+    std::string dir = tmp_dir();
+    Store s = Store::open(dir, nullptr);
+    CHECK(s.set(*parse_set_cookie("B=1; Path=/portal/index.html", "gw.test"), nullptr));
+    CHECK_EQ(s.for_request("gw.test", true, "/portal/index.html?server=x").size(), (size_t)1);
+    CHECK_EQ(s.for_request("gw.test", true, "/portal/index.htmlx?a=/").size(), (size_t)0);
+    rm_rf(dir);
+}
+
+TEST(cookie_store, domain_must_cover_the_setting_host) {
+    CHECK(!parse_set_cookie("S=1; Domain=other-gateway.example", "gw.example.com"));
+    CHECK(!parse_set_cookie("S=1; Domain=com", "gw.example.com"));
+    CHECK(!parse_set_cookie("S=1; Domain=sub.gw.example.com", "gw.example.com"));
+    CHECK(!parse_set_cookie("S=1; Domain=0.0.1", "127.0.0.1"));
+    CHECK(parse_set_cookie("S=1; Domain=example.com", "gw.example.com"));
+    CHECK(parse_set_cookie("S=1; Domain=gw.example.com", "gw.example.com"));
+    CHECK(parse_set_cookie("S=1; Domain=localhost", "localhost"));
+}
+
+TEST(cookie_store, hosts_compare_case_insensitively) {
+    std::string dir = tmp_dir();
+    Store s = Store::open(dir, nullptr);
+    CHECK(s.set(*parse_set_cookie("C=1; Domain=gw.example.com", "GW.Example.com"), nullptr));
+    CHECK(s.set(*parse_set_cookie("D=1", "GW.Example.com"), nullptr));
+    CHECK_EQ(s.for_request("GW.Example.com", true).size(), (size_t)2);
+    CHECK_EQ(s.for_request("gw.example.com", true).size(), (size_t)2);
+    rm_rf(dir);
+}
+
+TEST(cookie_store, default_directory_is_per_user) {
+    const std::string old_run = std::getenv("XDG_RUNTIME_DIR") ? std::getenv("XDG_RUNTIME_DIR") : "";
+    std::string dir = tmp_dir();
+    ::setenv("XDG_RUNTIME_DIR", dir.c_str(), 1);
+    CHECK_EQ(Store::default_dir(), dir + "/gpclient/cookies");
+    Store s = Store::open(Store::default_dir(), nullptr);  // creates the parents
+    CHECK(s.ok());
+    CHECK_EQ(mode_of(dir + "/gpclient"), (mode_t)0700);
+    ::unsetenv("XDG_RUNTIME_DIR");
+    CHECK(Store::default_dir().find("/tmp/gpclient-cookies") != 0 || !std::getenv("HOME"));
+    if (!old_run.empty())
+        ::setenv("XDG_RUNTIME_DIR", old_run.c_str(), 1);
+    rm_rf(dir);
+}
+
+TEST(cookie_store, refuses_a_directory_owned_by_someone_else) {
+    if (::geteuid() == 0)
+        return;  // root owns /usr; the check is for other users' directories
+    std::string err;
+    Store s = Store::open("/usr", &err);
+    CHECK(!s.ok());
+    CHECK(err.find("another user") != std::string::npos);
 }
 
 int main() {

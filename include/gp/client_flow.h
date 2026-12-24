@@ -55,7 +55,7 @@ struct ClientConfig {
     SecurityOptions security;
     gateway::GatewayConfig gateway;
     tunnel::TunnelConfig tunnel_cfg;
-    std::string cookie_dir = "/tmp/gpclient-cookies";  // created 0700 by GatewayClient
+    std::string cookie_dir;  // empty = gp::cookies::Store::default_dir()
 
     // Direct-credentials inputs (browser_auth mode ignores them).
     std::string username;            // --user

@@ -159,6 +159,10 @@ Security properties:
 - Set-Cookie values are parsed per RFC 6265 (Domain/Path/Expires/Max-Age/
   Secure/HttpOnly, host-only default) and control characters in names/values
   are rejected, so re-emitted `Cookie:` headers cannot inject other headers.
+- A cookie's `Domain` must cover the host that set it. Expired cookies delete
+  the stored one. The jar defaults to `$XDG_RUNTIME_DIR/gpclient/cookies`
+  (per user, cleared at logout), and a directory owned by another user is
+  refused.
 - Credentials appear only in the login POST body; error strings never contain
   username or password, and gateway-provided response bodies are not echoed
   into errors (H-3/M-3 redaction discipline).

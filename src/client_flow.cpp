@@ -206,7 +206,9 @@ ClientFlow::ClientFlow(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 std::unique_ptr<ClientFlow> ClientFlow::create(const ClientConfig& cfg, std::string* err) {
     auto impl = std::make_unique<Impl>();
     impl->cfg = cfg;
-    impl->gw = gateway::GatewayClient::create(cfg.security, cfg.gateway, cfg.cookie_dir, err);
+    if (impl->cfg.cookie_dir.empty())
+        impl->cfg.cookie_dir = cookies::Store::default_dir();
+    impl->gw = gateway::GatewayClient::create(cfg.security, cfg.gateway, impl->cfg.cookie_dir, err);
     if (!impl->gw)
         return nullptr;
     return std::unique_ptr<ClientFlow>(new ClientFlow(std::move(impl)));
