@@ -94,7 +94,8 @@ class GatewayClient {
     // Step 2. Discovers the login form, then POSTs hidden fields + username +
     // password (+ IKEY when the form does not carry it). Follows redirects up
     // to max_redirects on the gateway origin, ingesting cookies each hop; the
-    // final response must be 2xx. Error strings never contain credentials.
+    // final response must be 2xx and not a login page (gateways often answer a
+    // wrong password that way). Error strings never contain credentials.
     bool login(const std::string& username, const std::string& password,
                std::string* err = nullptr);
 
@@ -111,9 +112,12 @@ class GatewayClient {
     // stores the tunnel endpoint (see class comment for extraction rules).
     bool connect(std::string* err = nullptr);
 
-    // Step 4. Re-POSTs the saved portal form; 2xx or 3xx counts as renewed.
-    // Requires a successful connect() first.
+    // Step 4. Re-POSTs the saved portal form; 2xx or 3xx counts as renewed,
+    // except a login page or a redirect to it (or 401/403), which mean the
+    // session has expired. Requires a successful connect() first.
     bool extend_session(std::string* err = nullptr);
+    // True once extend_session() found that the session has expired.
+    bool session_expired() const { return session_expired_; }
 
     const std::string& session_id() const { return session_id_; }
     const std::string& tunnel_endpoint() const { return tunnel_endpoint_; }
@@ -134,6 +138,8 @@ class GatewayClient {
     void ingest_cookies(const http::HttpResponse& res);
     // Resolve a Location header value to an absolute URL on our origin.
     bool resolve_location(const std::string& location, std::string* out, std::string* err) const;
+    bool is_login_url(const std::string& url) const;
+    bool is_login_page(const std::string& body, const std::string& login_action) const;
 
     SecurityOptions opts_;
     GatewayConfig cfg_;
@@ -141,6 +147,7 @@ class GatewayClient {
     cookies::Store store_;
     std::string session_id_;
     std::string tunnel_endpoint_;
+    bool session_expired_ = false;
     // Saved portal form (action + fields) for extend_session().
     bool have_portal_form_ = false;
     std::string portal_action_;

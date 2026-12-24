@@ -185,6 +185,10 @@ struct ClientFlow::Impl {
     std::mutex ext_mu;
     std::condition_variable ext_cv;
     std::atomic<int> extensions{0};
+    std::atomic<int> renewal_failures{0};
+    std::atomic<bool> expired{false};
+    std::mutex error_mu;
+    std::string renewal_error;
     std::atomic<bool> stopped{false};
 };
 
@@ -381,6 +385,8 @@ bool ClientFlow::finish_connect_and_tunnel(TransportFactory transport, std::stri
     // Session-extension loop: renews the portal session TTL until stop().
     impl_->ext_stop.store(false);
     impl_->extensions.store(0);
+    impl_->renewal_failures.store(0);
+    impl_->expired.store(false);
     GP_TRACE("flow: session extension loop started (every ", impl_->cfg.session_extend_interval_s,
              "s)");
     impl_->ext_thread = std::thread([this] { extension_loop(); });
@@ -396,11 +402,23 @@ void ClientFlow::extension_loop() {
         }
         if (impl_->ext_stop.load())
             break;
-        // Renewal failures are not fatal (the gateway may be briefly unreachable);
-        // the loop retries on the next tick and ends only via stop().
+        // Renewal failures are not fatal (the gateway may be briefly unreachable):
+        // they are reported and retried on the next tick. An expired session
+        // cannot be renewed, so the loop ends there.
         std::string err;
         if (impl_->gw->extend_session(&err)) {
             impl_->extensions.fetch_add(1);
+            continue;
+        }
+        GP_TRACE("flow: session renewal failed: ", err);
+        {
+            std::lock_guard<std::mutex> lk(impl_->error_mu);
+            impl_->renewal_error = err;
+        }
+        impl_->renewal_failures.fetch_add(1);
+        if (impl_->gw->session_expired()) {
+            impl_->expired.store(true);
+            break;
         }
     }
 }
@@ -435,6 +453,19 @@ const std::string& ClientFlow::tunnel_endpoint() const {
 
 int ClientFlow::session_extensions() const {
     return impl_->extensions.load();
+}
+
+int ClientFlow::renewal_failures() const {
+    return impl_->renewal_failures.load();
+}
+
+std::string ClientFlow::last_renewal_error() const {
+    std::lock_guard<std::mutex> lk(impl_->error_mu);
+    return impl_->renewal_error;
+}
+
+bool ClientFlow::session_expired() const {
+    return impl_->expired.load();
 }
 
 bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* err) {

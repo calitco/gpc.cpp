@@ -123,8 +123,10 @@ struct GatewayFixture {
     std::string last_login_body;
     // Login succeeds only when this exact password is present ("" = accept all).
     std::string expected_password;
-    // Set by the destructor before close_fd so the serve loop can tell an idle
-    // accept timeout apart from a real shutdown and keep serving in between.
+    // Renewals (every POST after connect) are redirected to the login page.
+    std::atomic<bool> expire_session{false};
+    // Set by the destructor so the serve loop can tell an idle accept timeout
+    // apart from a real shutdown and keep serving in between.
     std::atomic<bool> stopping{false};
 
     GatewayFixture() = default;
@@ -133,9 +135,8 @@ struct GatewayFixture {
 
     ~GatewayFixture() {
         stopping.store(true);
-        listener.close_fd();  // unblocks the accept loop
         if (thread.joinable())
-            thread.join();
+            thread.join();  // the thread uses the listener until it returns
     }
 
     std::string base_url() const { return "http://127.0.0.1:" + std::to_string(port); }
@@ -193,6 +194,8 @@ struct GatewayFixture {
         }
         if (r.method == "POST" && r.path == "/tunnel/start") {
             ++tunnel_posts;
+            if (tunnel_posts > 1 && expire_session.load())
+                return http_response(302, "", {{"Location", "/sslvpn-login"}});
             if (tunnel_posts == 1)
                 return http_response(302, "",
                                      {{"Location", base_url() + "/tunnel/start?proto=ipsec"}});
@@ -463,6 +466,25 @@ TEST(clientflow, direct_flow_end_to_end) {
 
     flow->stop();  // joins the extension thread, disconnects the tunnel
     CHECK(raw->disconnect_calls == 1);
+}
+
+TEST(clientflow, expired_session_stops_renewals_and_is_reported) {
+    GatewayFixture gw;
+    gw.expire_session = true;
+    REQUIRE(gw.start());
+    ClientConfig cfg = make_cfg(gw, unique_cookie_dir());
+    cfg.want_tunnel = false;
+    std::string err;
+    auto flow = ClientFlow::create(cfg, &err);
+    REQUIRE(flow != nullptr);
+    CHECK(flow->run_direct(Credentials{"alice", "pw"}, nullptr, &err));
+    for (int i = 0; i < 100 && !flow->session_expired(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    CHECK(flow->session_expired());
+    CHECK_EQ(flow->session_extensions(), 0);
+    CHECK_EQ(flow->renewal_failures(), 1);
+    CHECK(flow->last_renewal_error().find("expired") != std::string::npos);
+    flow->stop();
 }
 
 TEST(clientflow, direct_flow_rejects_wrong_password_without_leaking_it) {

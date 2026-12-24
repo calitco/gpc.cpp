@@ -303,6 +303,23 @@ const std::pair<std::string, std::string>* attr_get(
     return nullptr;
 }
 
+// True when the page asks for a password.
+bool has_password_input(const std::string& html) {
+    const std::string view = markup_view(html);
+    for (size_t pos = find_tag(view, "input", 0); pos != std::string::npos;
+         pos = find_tag(view, "input", pos + 6)) {
+        const size_t end = find_tag_end(html, pos + 6);
+        if (end == std::string::npos)
+            break;
+        bool ok = true;
+        const auto attrs = parse_tag_attrs(html.substr(pos + 6, end - pos - 6), &ok);
+        const auto* type = attr_get(attrs, "type");
+        if (type && to_lower(decode_entities(type->second)) == "password")
+            return true;
+    }
+    return false;
+}
+
 }  // namespace
 
 bool parse_html_form(const std::string& html, size_t max_bytes, HtmlForm* out, std::string* err) {
@@ -426,6 +443,9 @@ bool is_loopback_host(const std::string& host) {
     return inet_pton(AF_INET, host.c_str(), &a) == 1 && (ntohl(a.s_addr) >> 24) == 127;
 }
 
+// The portal's login form.
+constexpr const char* kLoginPath = "/sslvpn-login";
+
 }  // namespace
 
 GatewayClient::GatewayClient(SecurityOptions opts, GatewayConfig cfg, cookies::Store store)
@@ -477,6 +497,24 @@ void GatewayClient::ingest_cookies(const http::HttpResponse& res) {
             GP_TRACE("cookies: stored '", c->name, "'");  // name only, never the value
         }
     }
+}
+
+bool GatewayClient::is_login_url(const std::string& url) const {
+    return trace_path(url) == trace_path(cfg_.base_url + kLoginPath);
+}
+
+// A login page where a result was expected means that authentication did not
+// happen (or no longer holds): it asks for a password, or its form posts back
+// to the login path or to `login_action`.
+bool GatewayClient::is_login_page(const std::string& body, const std::string& login_action) const {
+    if (has_password_input(body))
+        return true;
+    HtmlForm form;
+    if (!parse_html_form(body, opts_.max_http_response_bytes, &form))
+        return false;
+    return is_login_url(cfg_.base_url + form.action) ||
+           (!login_action.empty() &&
+            trace::redact_url(form.action) == trace::redact_url(login_action));
 }
 
 bool GatewayClient::resolve_location(const std::string& location, std::string* out,
@@ -620,6 +658,7 @@ bool GatewayClient::prelogin(std::string* err) {
         session_id_.clear();
         return false;
     }
+    session_expired_ = false;
     GP_TRACE("prelogin: session established");
     return true;
 }
@@ -630,7 +669,7 @@ bool GatewayClient::login(const std::string& username, const std::string& passwo
     // in this function copies them into error strings (H-3/M-3).
 
     // -- Form discovery -------------------------------------------------------
-    std::string url = cfg_.base_url + "/sslvpn-login";
+    std::string url = cfg_.base_url + kLoginPath;
     http::HttpResponse res;
     for (int hop = 0;; ++hop) {
         res = get(url, err);
@@ -718,6 +757,12 @@ bool GatewayClient::login(const std::string& username, const std::string& passwo
             *err = "login rejected by gateway (HTTP " + std::to_string(res.status_code) + ")";
         return false;
     }
+    // Gateways commonly answer a bad password with 200 and the form again.
+    if (is_login_page(res.body, form.action)) {
+        if (err)
+            *err = "login rejected by gateway (it returned the login page again)";
+        return false;
+    }
     GP_TRACE("login: accepted (HTTP ", res.status_code, ")");
     return true;
 }
@@ -782,6 +827,11 @@ bool GatewayClient::saml_login(const std::string& payload, const std::string& re
             *err = "saml_login rejected by gateway (HTTP " + std::to_string(res.status_code) + ")";
         return false;
     }
+    if (is_login_page(res.body, "")) {
+        if (err)
+            *err = "saml_login rejected by gateway (it returned a login page)";
+        return false;
+    }
     GP_TRACE("saml_login: accepted (HTTP ", res.status_code, ")");
     return true;
 }
@@ -792,6 +842,13 @@ bool GatewayClient::connect(std::string* err) {
             *err = "connect: prelogin() must succeed first";
         return false;
     }
+    tunnel_endpoint_.clear();
+    auto not_authenticated = [&] {
+        tunnel_endpoint_.clear();
+        if (err)
+            *err = "connect: not authenticated (the gateway asked to log in again)";
+        return false;
+    };
     // -- Portal page ----------------------------------------------------------
     std::string url = cfg_.base_url +
                       "/portal/index.html?server=" + form_encode(cfg_.gateway_host) +
@@ -816,6 +873,8 @@ bool GatewayClient::connect(std::string* err) {
             }
             if (!resolve_location(loc, &url, err))
                 return false;
+            if (is_login_url(url))
+                return not_authenticated();
             continue;
         }
         break;
@@ -825,6 +884,8 @@ bool GatewayClient::connect(std::string* err) {
             *err = "connect: portal page got HTTP " + std::to_string(res.status_code);
         return false;
     }
+    if (is_login_page(res.body, ""))
+        return not_authenticated();
     HtmlForm form;
     std::string ferr;
     if (!parse_html_form(res.body, opts_.max_http_response_bytes, &form, &ferr)) {
@@ -848,7 +909,6 @@ bool GatewayClient::connect(std::string* err) {
         return false;
     ingest_cookies(res);
 
-    tunnel_endpoint_.clear();
     if (res.status_code >= 300 && res.status_code < 400) {
         std::string loc = header_lookup(res, "location");
         if (loc.empty()) {
@@ -859,6 +919,8 @@ bool GatewayClient::connect(std::string* err) {
         if (!resolve_location(loc, &tunnel_endpoint_, err))
             return false;
     } else if (res.status_code >= 200 && res.status_code < 300) {
+        if (has_password_input(res.body))
+            return not_authenticated();
         // Endpoint in the body: a form whose action is the tunnel path.
         HtmlForm f2;
         std::string ferr2;
@@ -874,6 +936,9 @@ bool GatewayClient::connect(std::string* err) {
             *err = "connect: HTTP " + std::to_string(res.status_code);
         return false;
     }
+
+    if (is_login_url(tunnel_endpoint_))
+        return not_authenticated();
 
     // Remember the portal form for extend_session().
     GP_TRACE("connect: tunnel endpoint = ", trace::redact_url(tunnel_endpoint_));
@@ -893,9 +958,24 @@ bool GatewayClient::extend_session(std::string* err) {
     if (!res.ok)
         return false;
     ingest_cookies(res);
-    // Both a fresh page (2xx) and an endpoint redirect (3xx) mean the gateway
-    // accepted the session.
-    long sc = res.status_code;
+    // A fresh page (2xx) or an endpoint redirect (3xx) renews the session,
+    // unless either one is the login page: then the session is gone.
+    const long sc = res.status_code;
+    bool expired = sc == 401 || sc == 403;
+    if (sc >= 300 && sc < 400) {
+        std::string target;
+        if (!resolve_location(header_lookup(res, "location"), &target, err))
+            return false;
+        expired = is_login_url(target);
+    } else if (sc >= 200 && sc < 300) {
+        expired = is_login_page(res.body, "");
+    }
+    if (expired) {
+        session_expired_ = true;
+        if (err)
+            *err = "extend_session: the session has expired";
+        return false;
+    }
     if (sc < 200 || sc >= 400) {
         if (err)
             *err = "extend_session: HTTP " + std::to_string(sc);

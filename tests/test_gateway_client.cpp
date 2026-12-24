@@ -8,6 +8,7 @@
 
 #include <cctype>
 #include <cstdlib>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -146,6 +147,7 @@ struct MultiServer {
     uint16_t port = 0;
     std::vector<std::string> requests;
     std::mutex mu;
+    std::atomic<bool> stopping{false};
 
     // The serving thread captures `this`, so this must not be copied/moved.
     MultiServer() = default;
@@ -158,7 +160,9 @@ struct MultiServer {
         port = listener.port();
         thread = std::thread([this, handler, max_requests] {
             for (int i = 0; i < max_requests; ++i) {
-                int cfd = listener.accept_with_timeout(5000);
+                int cfd = -1;
+                for (int waited = 0; cfd < 0 && waited < 5000 && !stopping; waited += 50)
+                    cfd = listener.accept_with_timeout(50);
                 if (cfd < 0)
                     break;
                 std::string raw = read_request(cfd);
@@ -184,9 +188,9 @@ struct MultiServer {
     }
 
     ~MultiServer() {
-        listener.close_fd();
+        stopping = true;
         if (thread.joinable())
-            thread.join();
+            thread.join();  // the thread uses the listener until it returns
     }
 };
 
@@ -380,11 +384,41 @@ const char* kPortalHtml =
 // Fixture gateway: prelogin -> login (302 + cookie) -> portal -> connect.
 // `connect_mode`: "redirect" => POST /sslvpn/conn answers 302 Location;
 //                 "form"     => answers 200 with a form naming the endpoint.
+const char* kPasswordHtml =
+    "<form action=\"/sslvpn/auth\" method=\"post\">"
+    "<input name=\"username\"><input type=\"password\" name=\"password\"></form>";
+
+// Failure modes: "badpw-password" / "badpw-hidden" answer the credentials with
+// 200 and a login page; "portal-bounce" and "connect-bounce" redirect to the
+// login page; "expire-redirect" / "expire-page" expire the session after the
+// first connect POST.
 void start_fixture_gateway(MultiServer& srv, const std::string& connect_mode) {
+    auto connects = std::make_shared<std::atomic<int>>(0);
     CHECK(srv.start(
-        [connect_mode](int cfd, const std::string& raw) {
+        [connect_mode, connects](int cfd, const std::string& raw) {
             auto req = parse_request(raw);
             std::string resp;
+            const bool is_connect =
+                req.method == "POST" && req.path.rfind("/sslvpn/conn", 0) == 0;
+            const bool expired = is_connect && ++*connects > 1;
+            const bool bounce =
+                (connect_mode == "portal-bounce" &&
+                 req.path.rfind("/portal/index.html", 0) == 0) ||
+                (connect_mode == "connect-bounce" && is_connect) ||
+                (connect_mode == "expire-redirect" && expired);
+            if (bounce) {
+                resp = http_response(302, "", {{"Location", "/sslvpn-login?expired=1"}});
+                gp::net::send_all(cfd, resp.data(), resp.size());
+                return;
+            }
+            if ((connect_mode == "expire-page" && expired) ||
+                (connect_mode.rfind("badpw", 0) == 0 && req.method == "POST" &&
+                 req.path.rfind("/sslvpn-login", 0) == 0)) {
+                resp = http_response(200, connect_mode == "badpw-hidden" ? kLoginHtml
+                                                                         : kPasswordHtml);
+                gp::net::send_all(cfd, resp.data(), resp.size());
+                return;
+            }
             if (req.method == "GET" && req.path.rfind("/sslvpnd/prelogin.xml", 0) == 0) {
                 resp = http_response(200, "<prelogin><session_id>SESS-1</session_id></prelogin>",
                                      {{"Set-Cookie", "IKEY=SESS-1; Path=/; HttpOnly"}});
@@ -517,6 +551,49 @@ TEST(gateway_flow, connect_endpoint_from_form_body) {
 }
 
 // ---- Fail-closed behavior --------------------------------------------------
+
+TEST(gateway_fail, login_page_after_credentials_is_a_rejection) {
+    for (const char* mode : {"badpw-password", "badpw-hidden"}) {
+        MultiServer srv;
+        start_fixture_gateway(srv, mode);
+        auto client = make_client(srv, tmp_dir("badpw"));
+        std::string err;
+        CHECK(client->prelogin(&err));
+        CHECK(!client->login("admin", "wr0ng-secret", &err));
+        CHECK(err.find("login page") != std::string::npos);
+        CHECK(err.find("wr0ng-secret") == std::string::npos);
+    }
+}
+
+TEST(gateway_fail, redirect_to_login_during_connect_is_a_rejection) {
+    for (const char* mode : {"portal-bounce", "connect-bounce"}) {
+        MultiServer srv;
+        start_fixture_gateway(srv, mode);
+        auto client = make_client(srv, tmp_dir("bounce"));
+        std::string err;
+        CHECK(client->prelogin(&err));
+        CHECK(client->login("admin", "pw", &err));
+        CHECK(!client->connect(&err));
+        CHECK(err.find("not authenticated") != std::string::npos);
+        CHECK(client->tunnel_endpoint().empty());
+    }
+}
+
+TEST(gateway_fail, expired_session_is_not_counted_as_renewed) {
+    for (const char* mode : {"expire-redirect", "expire-page"}) {
+        MultiServer srv;
+        start_fixture_gateway(srv, mode);
+        auto client = make_client(srv, tmp_dir("expire"));
+        std::string err;
+        CHECK(client->prelogin(&err));
+        CHECK(client->login("admin", "pw", &err));
+        CHECK(client->connect(&err));
+        CHECK(!client->session_expired());
+        CHECK(!client->extend_session(&err));
+        CHECK(client->session_expired());
+        CHECK(err.find("expired") != std::string::npos);
+    }
+}
 
 TEST(gateway_fail, prelogin_rejects_dtd_and_bad_status) {
     // DOCTYPE => XXE vector: must be rejected by the strict XML parser.
