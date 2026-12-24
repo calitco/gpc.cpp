@@ -1,8 +1,8 @@
 // Tunnel layer (Wave G) — the security-relevant surface of the GlobalProtect
 // tunnel data plane, decoupled from the actual OpenConnect backend.
 //
-// Why a transport interface? Upstream libopenconnect does not speak
-// GlobalProtect; the reference project runs it with private patches (their
+// Why a transport interface? The data plane comes from libopenconnect, which
+// the reference project runs with a few patches (their
 // 0005-Expose-GlobalProtect-session-metadata.patch). This module therefore
 // implements and unit-tests everything that is security-relevant INDEPENDENT
 // of the backend:

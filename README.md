@@ -81,9 +81,10 @@ apps/        gpclient — end-to-end client binary (Wave H)
   (`yuezk/GlobalProtect-openconnect`, public) layers seven small patches on
   top (app/OS version knobs, HIP-script arguments, session-metadata getters —
   see `implementation.plan.md` §5.2). Building and wrapping that patched
-  library is deferred work, not a missing dependency. `gpclient` therefore
-  authenticates, obtains the tunnel endpoint, and keeps the session alive;
-  with `--no-tunnel` it stops right after the endpoint is obtained. A
+  library is deferred work, not a missing dependency. Until then `gpclient`
+  refuses to start, before sending any credential, unless `--no-tunnel` is
+  given; with it, the client authenticates, obtains the tunnel endpoint and
+  keeps the portal session alive. A
   production build injects a `TunnelTransport` implementation (see the tunnel
   layer section) — the security policy around it is fully implemented and
   tested either way.
@@ -240,8 +241,8 @@ connect                  portal form POST -> tunnel endpoint from Location
   |
   v
 tunnel                   TunnelClient: cert policy on every presented cert
-  |                      (no backend compiled in this build: explicit error,
-  |                      or stop early with --no-tunnel)
+  |                      (no backend in this build: refused before any
+  |                      credential is sent, unless --no-tunnel)
   v
 session extension loop   re-POSTs the saved portal form every
                          --extend-interval-s until Ctrl-C; RAII teardown
@@ -255,7 +256,8 @@ gpclient --browser-auth
   +-> prelogin (as above)
   +-> start CallbackListener   127.0.0.1, one-shot token path (H-1)
   +-> start AuthServer         local page, escaped HTML, validated redirect (H-2)
-  +-> [optional] --gui-program GUI host; its URL is delivered on stdin (H-3)
+  +-> [optional] --gui-program GUI host; its URL is delivered on stdin (H-3);
+  |     it runs while the callback is awaited and is stopped afterwards
   |
   v
 user authenticates in the browser/IdP; the GP plugin POSTs the payload to the
@@ -279,6 +281,8 @@ Security properties:
   password is read once and never copied into error strings.
 - The browser-auth branch reuses the hardened one-shot callback listener and
   auth page server; the optional GUI host receives its URL on stdin.
+- The first Ctrl-C or SIGTERM cancels cleanly, including the browser wait; a
+  second one kills the process.
 - Posture failure is fail-closed before any gateway traffic.
 - No static state: `ClientFlow` owns everything, so concurrent flows are safe.
 - `--verbose` (or `-v`) traces the whole process to stderr — stage transitions,

@@ -8,11 +8,10 @@
 // file (--credentials-file), NEVER argv (H-3). In browser-auth mode no
 // credentials are needed at all.
 //
-// Tunnel backend: this build does not compile in libopenconnect (upstream
-// OpenConnect does not speak GlobalProtect without the reference project's
-// patches). The client therefore authenticates, obtains the tunnel endpoint,
-// and keeps the session alive; with --no-tunnel it stops right after the
-// endpoint is obtained. A build with a TunnelTransport backend injects it via
+// Tunnel backend: this build does not compile in libopenconnect, so without
+// --no-tunnel the client refuses to start (before sending any credential).
+// With --no-tunnel it authenticates, obtains the tunnel endpoint and keeps the
+// session alive. A build with a TunnelTransport backend injects it via
 // ClientFlow::run_*().
 #include <chrono>
 #include <csignal>
@@ -32,6 +31,17 @@ void on_signal(int) {
     g_stop = 1;
 }
 
+// The first Ctrl-C or SIGTERM cancels cleanly. SA_RESETHAND restores the
+// default action, so a second one kills the process.
+void install_signal_handlers() {
+    struct sigaction sa {};
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESETHAND;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+}
+
 void print_usage() {
     std::cout
         << "usage: gpclient --gateway <host> [options]\n"
@@ -49,7 +59,8 @@ void print_usage() {
            "  --cookie-dir <dir>                  session cookie store (default\n"
            "                                       $XDG_RUNTIME_DIR/gpclient/cookies)\n"
            "  --tunnel-proto <ipsec|dtls>         tunnel protocol (default ipsec)\n"
-           "  --no-tunnel                         stop after obtaining the tunnel endpoint\n"
+           "  --no-tunnel                         keep the session without a tunnel (required:\n"
+           "                                       no tunnel backend is built in)\n"
            "  --gui-program <path>                GUI host for browser auth (URL on its stdin)\n"
            "  --posture-program <path>            posture check binary (fail closed on non-zero "
            "exit)\n"
@@ -86,6 +97,8 @@ gp::client::ClientFlow::TransportFactory no_backend() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Flush every write: the auth URL must show even when stdout is a pipe.
+    std::cout << std::unitbuf;
     if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
         print_usage();
         return 0;
@@ -116,17 +129,18 @@ int main(int argc, char** argv) {
     for (const auto& note : cfg.security.describe_policy())
         std::cout << "[policy] " << note << "\n";
 
+    cfg.interrupted = [] { return g_stop != 0; };
     auto flow = gp::client::ClientFlow::create(cfg, &err);
     if (!flow) {
         std::cerr << "gpclient: " << err << "\n";
         return 1;
     }
 
-    ::signal(SIGINT, on_signal);
-    ::signal(SIGTERM, on_signal);
-
+    // Signal handlers go in after the password has been read, so that Ctrl-C
+    // at that prompt still just ends the program.
     bool ok;
     if (cfg.browser_auth) {
+        install_signal_handlers();
         std::cout << "[auth] browser mode — waiting for the one-shot callback...\n";
         ok = flow->run_browser_auth(
             no_backend(),
@@ -142,12 +156,13 @@ int main(int argc, char** argv) {
             std::cerr << "gpclient: " << err << "\n";
             return 1;
         }
+        install_signal_handlers();
         ok = flow->run_direct(creds, no_backend(), &err);
     }
     if (!ok) {
         std::cerr << "gpclient: " << err << "\n";
         flow->stop();
-        return 1;
+        return g_stop ? 130 : 1;
     }
 
     std::cout << "[tunnel] endpoint: " << flow->tunnel_endpoint() << "\n";

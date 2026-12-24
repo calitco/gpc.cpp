@@ -198,7 +198,6 @@ struct ClientFlow::Impl {
     std::atomic<bool> expired{false};
     std::mutex error_mu;
     std::string renewal_error;
-    std::atomic<bool> stopped{false};
 };
 
 ClientFlow::ClientFlow(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
@@ -245,9 +244,42 @@ bool ClientFlow::run_posture(std::string* err) {
     return true;
 }
 
+// Everything that must hold before any credential or session traffic.
+bool ClientFlow::prepare(const TransportFactory& factory,
+                         std::unique_ptr<tunnel::TunnelTransport>* transport, std::string* err) {
+    if (impl_->ext_thread.joinable() && !impl_->expired.load()) {
+        if (err)
+            *err = "a session is already active; call stop() first";
+        return false;
+    }
+    stop();  // tidy up after an earlier or expired session
+    impl_->tunnel.reset();
+    // Without a backend the tunnel cannot come up, so do not authenticate.
+    if (impl_->cfg.want_tunnel) {
+        *transport = factory ? factory() : nullptr;
+        if (!*transport) {
+            if (err)
+                *err =
+                    "tunnel: no transport backend available in this build "
+                    "(libopenconnect not compiled in); use --no-tunnel to stop at the endpoint";
+            return false;
+        }
+    }
+    return run_posture(err);
+}
+
+bool ClientFlow::interrupted(std::string* err) const {
+    if (!impl_->cfg.interrupted || !impl_->cfg.interrupted())
+        return false;
+    if (err)
+        *err = "interrupted";
+    return true;
+}
+
 bool ClientFlow::run_direct(const Credentials& creds, TransportFactory transport,
                             std::string* err) {
-    if (!run_posture(err))
+    std::unique_ptr<tunnel::TunnelTransport> backend;
+    if (!prepare(transport, &backend, err) || interrupted(err))
         return false;
     GP_TRACE("flow: direct auth for user '", creds.username, "'");
 
@@ -258,6 +290,8 @@ bool ClientFlow::run_direct(const Credentials& creds, TransportFactory transport
             *err = "prelogin: " + step_err;
         return false;
     }
+    if (interrupted(err))
+        return false;
     GP_TRACE("flow: login");
     if (!impl_->gw->login(creds.username, creds.password, &step_err)) {
         // step_err never contains credentials (guaranteed by GatewayClient).
@@ -265,12 +299,13 @@ bool ClientFlow::run_direct(const Credentials& creds, TransportFactory transport
             *err = "login: " + step_err;
         return false;
     }
-    return finish_connect_and_tunnel(std::move(transport), err);
+    return finish_connect_and_tunnel(std::move(backend), err);
 }
 
 bool ClientFlow::run_browser_auth(TransportFactory transport, const ServersReadyHook& on_ready,
                                   std::string* err) {
-    if (!run_posture(err))
+    std::unique_ptr<tunnel::TunnelTransport> backend;
+    if (!prepare(transport, &backend, err) || interrupted(err))
         return false;
 
     std::string step_err;
@@ -305,12 +340,16 @@ bool ClientFlow::run_browser_auth(TransportFactory transport, const ServersReady
              " (one-shot URL hidden)");
 
     // Optional GUI host: the URL (with its one-time token) goes over STDIN,
-    // never argv (H-3). Spawn failure is not fatal — the operator can open the
-    // URL manually.
+    // never argv (H-3). It runs alongside the wait below and is stopped once
+    // that ends. Spawn failure is not fatal — the operator can open the URL
+    // manually.
+    std::unique_ptr<gui::GuiProcess> gui_host;
     if (!impl_->cfg.gui_program.empty()) {
         gui::GuiConfig g;
         g.program = impl_->cfg.gui_program;
-        gui::launch(g, impl_->auth_server->url());
+        gui_host = gui::GuiProcess::start(g, impl_->auth_server->url());
+        if (!gui_host)
+            GP_TRACE("flow: browser auth: could not run the GUI program");
     }
 
     // Both servers are up: hand the URLs to the caller (the CLI prints them;
@@ -321,7 +360,16 @@ bool ClientFlow::run_browser_auth(TransportFactory transport, const ServersReady
         on_ready(impl_->auth_server->url(), callback_url);
     }
 
-    auth::CallbackResult cb = impl_->callback->wait_for_callback();
+    auth::CallbackResult cb;
+    for (;;) {
+        if (auto r = impl_->callback->wait_for_callback(std::chrono::milliseconds(100))) {
+            cb = std::move(*r);
+            break;
+        }
+        if (interrupted(err))
+            return false;
+    }
+    gui_host.reset();
     if (cb.status != auth::CallbackResult::Status::Delivered) {
         if (err)
             *err = "browser auth: " + cb.reason;
@@ -357,10 +405,13 @@ bool ClientFlow::run_browser_auth(TransportFactory transport, const ServersReady
             *err = "saml_login: " + step_err;
         return false;
     }
-    return finish_connect_and_tunnel(std::move(transport), err);
+    return finish_connect_and_tunnel(std::move(backend), err);
 }
 
-bool ClientFlow::finish_connect_and_tunnel(TransportFactory transport, std::string* err) {
+bool ClientFlow::finish_connect_and_tunnel(std::unique_ptr<tunnel::TunnelTransport> backend,
+                                           std::string* err) {
+    if (interrupted(err))
+        return false;
     std::string step_err;
     GP_TRACE("flow: connect");
     if (!impl_->gw->connect(&step_err)) {
@@ -369,17 +420,12 @@ bool ClientFlow::finish_connect_and_tunnel(TransportFactory transport, std::stri
         return false;
     }
 
+    if (interrupted(err))
+        return false;
+
     if (impl_->cfg.want_tunnel) {
-        auto transport_impl = transport ? transport() : nullptr;
-        if (!transport_impl) {
-            if (err)
-                *err =
-                    "tunnel: no transport backend available in this build "
-                    "(libopenconnect not compiled in); use --no-tunnel to stop at the endpoint";
-            return false;
-        }
         impl_->tunnel =
-            std::make_unique<tunnel::TunnelClient>(impl_->cfg.security, std::move(transport_impl));
+            std::make_unique<tunnel::TunnelClient>(impl_->cfg.security, std::move(backend));
         tunnel::TunnelConfig tcfg = impl_->cfg.tunnel_cfg;
         tcfg.endpoint_url = impl_->gw->tunnel_endpoint();
         std::string cookie_header =
@@ -437,21 +483,26 @@ void ClientFlow::extension_loop() {
 void ClientFlow::stop() {
     if (!impl_)
         return;
-    // Idempotent: the destructor calls stop() again after an explicit one.
-    bool expected = false;
-    if (!impl_->stopped.compare_exchange_strong(expected, true))
-        return;
-    impl_->ext_stop.store(true);
+    // Repeatable: each step is a no-op once done, so a flow can run again.
+    const bool was_running = impl_->ext_thread.joinable();
+    {
+        // Set under the mutex, or the loop could miss the wake-up and sleep for
+        // a whole renewal interval.
+        std::lock_guard<std::mutex> lk(impl_->ext_mu);
+        impl_->ext_stop.store(true);
+    }
     impl_->ext_cv.notify_all();
-    if (impl_->ext_thread.joinable())
+    if (was_running)
         impl_->ext_thread.join();
+    // Stopped, not destroyed: metadata() stays readable until the next run.
     if (impl_->tunnel)
         impl_->tunnel->disconnect();
     if (impl_->callback)
         impl_->callback->stop();
     if (impl_->auth_server)
         impl_->auth_server->stop();
-    GP_TRACE("flow: stopped after ", impl_->extensions.load(), " session renewal(s)");
+    if (was_running)
+        GP_TRACE("flow: stopped after ", impl_->extensions.load(), " session renewal(s)");
 }
 
 const tunnel::SessionMetadata* ClientFlow::metadata() const {
