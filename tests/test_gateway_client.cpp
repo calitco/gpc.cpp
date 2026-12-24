@@ -641,6 +641,33 @@ TEST(gateway_fail, create_validates_config) {
     CHECK(GatewayClient::create(o, empty_host, tmp_dir("fail8"), &err) == nullptr);
 }
 
+TEST(gateway, html_form_matches_tags_case_insensitively) {
+    gp::gateway::HtmlForm f;
+    CHECK(gp::gateway::parse_html_form(
+        "<FORM METHOD=\"POST\" ACTION=\"/Login\"><Input TYPE=\"Hidden\" NAME=\"csrf\" VALUE=\"T\">"
+        "</FORM ><input type=hidden name=outside value=1>",
+        1 << 20, &f));
+    CHECK_EQ(f.action, std::string("/Login"));
+    REQUIRE(f.fields.size() == 1);
+    CHECK_EQ(f.fields[0].first, std::string("csrf"));
+    CHECK_EQ(f.fields[0].second, std::string("T"));
+}
+
+TEST(gateway, html_form_skips_comments_and_script_text) {
+    gp::gateway::HtmlForm f;
+    CHECK(gp::gateway::parse_html_form(
+        "<!-- <form method=post action=/commented></form> -->"
+        "<script>var s = '<form method=post action=/scripted>';</script>"
+        "<p title=it's>text</p>"
+        "<form method=post action=/real data-x=\"<!--\">"
+        "<!-- <input type=hidden name=old value=1> -->"
+        "<input type=hidden name=h value=\"a>b\"></form>",
+        1 << 20, &f));
+    CHECK_EQ(f.action, std::string("/real"));
+    REQUIRE(f.fields.size() == 1);
+    CHECK_EQ(f.fields[0].second, std::string("a>b"));
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }
