@@ -132,7 +132,7 @@ TEST(tunnel, config_allows_http_loopback_for_tests) {
 }
 
 TEST(tunnel, config_accepts_https_with_port_and_query) {
-    TunnelConfig c{"https://gw.example.com:8443/tunnel/start?proto=ipsec&key=abc", "dtls"};
+    TunnelConfig c{"https://gw.example.com:8443/tunnel/start?proto=ipsec&key=abc", "ssl"};
     CHECK(validate_tunnel_config(c));
 }
 

@@ -10,11 +10,10 @@
 // or POSTed to the callback listener. Terminal echo is off whenever a secret is
 // typed or pasted.
 //
-// Tunnel backend: this build does not compile in libopenconnect, so without
-// --no-tunnel the client refuses to start (before sending any credential).
-// With --no-tunnel it authenticates, obtains the tunnel endpoint and keeps the
-// session. A build with a TunnelTransport backend injects it via
-// ClientFlow::run_*().
+// Tunnel: run as root, the client drives it with libopenconnect; otherwise it
+// asks NetworkManager to (gp/tunnel_backends.h). If neither is possible it says
+// so before reading any credential. --no-tunnel signs in and keeps the session
+// without one.
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
@@ -32,6 +31,7 @@
 
 #include "gp/client_flow.h"
 #include "gp/trace.h"
+#include "gp/tunnel_backends.h"
 
 namespace {
 
@@ -50,6 +50,7 @@ void install_signal_handlers() {
     sa.sa_flags = SA_RESETHAND;
     sigaction(SIGINT, &sa, nullptr);
     sigaction(SIGTERM, &sa, nullptr);
+    sigaction(SIGHUP, &sa, nullptr);  // a closed terminal: disconnect and log out
 }
 
 // Terminal echo off while in scope, so that secrets do not show on screen. With
@@ -169,9 +170,15 @@ void print_usage() {
            "  --base-url <url>                    server origin (default https://<host>)\n"
            "  --cookie-dir <dir>                  session cookie store (default\n"
            "                                       $XDG_RUNTIME_DIR/gpclient/cookies)\n"
-           "  --tunnel-proto <ipsec|dtls>         tunnel protocol (default ipsec)\n"
-           "  --no-tunnel                         keep the session without a tunnel (required:\n"
-           "                                       no tunnel backend is built in)\n"
+           "  --tunnel <auto|openconnect|networkmanager>\n"
+           "                                       who runs the VPN (default auto: libopenconnect\n"
+           "                                       as root, otherwise NetworkManager)\n"
+           "  --tunnel-proto <ipsec|ssl>          ESP with HTTPS fallback (default), or HTTPS "
+           "only\n"
+           "  --vpnc-script <path>                openconnect: sets up routes and DNS (default\n"
+           "                                       /etc/vpnc/vpnc-script)\n"
+           "  --interface <name>                  openconnect: name of the VPN interface\n"
+           "  --no-tunnel                         sign in and keep the session without a tunnel\n"
            "  --gui-program <path>                GUI host for browser auth (URL on its stdin)\n"
            "  --posture-program <path>            posture check binary (fail closed on non-zero "
            "exit)\n"
@@ -195,15 +202,14 @@ void print_usage() {
            "<n>\n";
 }
 
-// This build has no compiled-in tunnel backend; the factory reports that via
-// nullptr and ClientFlow fails with an explicit, actionable message unless
-// --no-tunnel was given.
-gp::client::ClientFlow::TransportFactory no_backend() {
-    return [] { return std::unique_ptr<gp::tunnel::TunnelTransport>(nullptr); };
+gp::client::ClientFlow::TransportFactory backend_factory(const gp::client::ClientConfig& cfg) {
+    return [backend = cfg.tunnel_backend, options = cfg.backend_options] {
+        return gp::tunnel::make_transport(backend, options);
+    };
 }
 
 int report_failure(gp::client::ClientFlow& flow, const std::string& err) {
-    std::cerr << "gpclient: " << err << "\n";
+    std::cerr << "gpclient: " << (g_stop ? "interrupted" : err) << "\n";
     flow.stop();
     return g_stop ? 130 : 1;
 }
@@ -245,6 +251,19 @@ int main(int argc, char** argv) {
     for (const auto& note : cfg.security.describe_policy())
         std::cout << "[policy] " << note << "\n";
 
+    // Before any credential is asked for: can a tunnel be set up at all?
+    gp::tunnel::Backend backend = gp::tunnel::Backend::Automatic;
+    if (cfg.want_tunnel) {
+        std::string why;
+        backend = gp::tunnel::select_backend(cfg.tunnel_backend, &why);
+        if (backend == gp::tunnel::Backend::Automatic) {
+            std::cerr << "gpclient: no tunnel: " << why << "\n(--no-tunnel signs in without one)\n";
+            return 1;
+        }
+        cfg.tunnel_backend = backend;
+    }
+    cfg.backend_options.cancelled = [] { return g_stop != 0; };
+
     LinkReader links;
     // Set while a pasted link is awaited. Released before anything else reads
     // the terminal: settings are restored in the reverse order of changing them.
@@ -273,7 +292,7 @@ int main(int argc, char** argv) {
     if (cfg.browser_auth) {
         std::cout << "[auth] browser mode — waiting for the sign-in result...\n";
         ok = flow->run_browser_auth(
-            no_backend(),
+            backend_factory(cfg),
             [&quiet_paste](const gp::client::ClientFlow::SignInPage& page) {
                 std::cout << "[auth] open in your browser: " << page.auth_page_url << "\n"
                           << "[auth] then paste the globalprotectcallback: link here (input is "
@@ -304,7 +323,7 @@ int main(int argc, char** argv) {
         }
         if (!have_credentials)
             return report_failure(*flow, g_stop ? "interrupted" : err);
-        ok = flow->run_direct(creds, no_backend(), &err);
+        ok = flow->run_direct(creds, backend_factory(cfg), &err);
     }
     if (!ok)
         return report_failure(*flow, err);
@@ -314,6 +333,8 @@ int main(int argc, char** argv) {
               << (settings.ip_address.empty() ? settings.ip_address_v6 : settings.ip_address)
               << "\n";
     std::cout << "[tunnel] endpoint: " << flow->tunnel_endpoint() << "\n";
+    if (cfg.want_tunnel)
+        std::cout << "[tunnel] up via " << gp::tunnel::backend_name(backend) << "\n";
     if (const auto* m = flow->metadata()) {
         if (m->present) {
             std::cout << "[session] user=" << m->user;
@@ -326,7 +347,7 @@ int main(int argc, char** argv) {
 
     int failures_shown = 0;
     bool hip_shown = false;
-    while (!g_stop && !flow->session_expired()) {
+    while (!g_stop && !flow->session_expired() && !flow->tunnel_lost()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
         const int failures = flow->check_failures();
         if (failures != failures_shown && !flow->session_expired()) {
@@ -341,6 +362,11 @@ int main(int argc, char** argv) {
     }
     if (flow->session_expired()) {
         std::cerr << "gpclient: the session has expired; run gpclient again to log in\n";
+        flow->stop();
+        return 1;
+    }
+    if (flow->tunnel_lost() && !g_stop) {
+        std::cerr << "gpclient: the VPN tunnel went down\n";
         flow->stop();
         return 1;
     }

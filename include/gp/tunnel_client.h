@@ -1,20 +1,17 @@
 // Tunnel layer (Wave G) — the security-relevant surface of the GlobalProtect
-// tunnel data plane, decoupled from the actual OpenConnect backend.
+// tunnel, decoupled from whatever carries it.
 //
-// Why a transport interface? The data plane comes from libopenconnect, which
-// the reference project runs with a few patches (their
-// 0005-Expose-GlobalProtect-session-metadata.patch). This module therefore
-// implements and unit-tests everything that is security-relevant INDEPENDENT
-// of the backend:
+// TunnelTransport is implemented on libopenconnect and on NetworkManager
+// (gp/tunnel_backends.h). This module holds what is security-relevant for any
+// of them:
 //
 //  - endpoint URL validation (scheme rules, no embedded credentials);
 //  - CertPolicyCallback: the tunnel-level fix for finding C-1. A backend MUST
-//    route every presented certificate through this callback (the exact
-//    function a fixed OpenConnect validate_peer_cert() would call). The old
-//    shim returned "accept" unconditionally; here the full SecurityOptions
-//    policy applies — strict by default, pinning, audited opt-in — and every
-//    decision is recorded for logging. A backend that cannot enforce this is
-//    simply not built in, never silently weakened.
+//    put every certificate it will accept through this callback, or pin one that
+//    passed it. The old shim returned "accept" unconditionally; here the full
+//    SecurityOptions policy applies — strict by default, pinning, audited
+//    opt-in — and every decision is recorded for logging. A backend that cannot
+//    enforce this is not built in, never silently weakened.
 //  - SessionMetadata: a safe C++ port of the reference project's patch 0005
 //    (user / user-expires extraction). The audit flagged an apparent
 //    uninitialized-read there ("verified non-issue"); this port keeps that
@@ -24,10 +21,8 @@
 //  - CRL checking (gp::cert with --check-crl) applies to tunnel TLS via the
 //    same verifier the callback uses.
 //
-// The production backend wraps (patched) libopenconnect and implements
-// TunnelTransport; it is an integration seam, compiled in only when the
-// library is available. Tests inject FakeTransport-style fakes, so the whole
-// policy layer is exercised without any tunnel dependency.
+// Tests inject fake transports, so the policy layer is exercised without any
+// tunnel library; tests/integration drives the real ones.
 #pragma once
 
 #include <cstddef>
@@ -48,9 +43,25 @@ struct TunnelConfig {
     // "https://gw.example.com/ssl-tunnel-connect.sslvpn". https is required;
     // http://127.0.0.1 is accepted for loopback test servers only.
     std::string endpoint_url;
-    // Tunnel protocol: "ipsec" or "dtls".
+    // "ipsec" (ESP, falling back to HTTPS) or "ssl" (HTTPS only).
     std::string proto = "ipsec";
 };
+
+// The tunnel backends; see gp/tunnel_backends.h for what each one does.
+enum class Backend { Automatic, OpenConnect, NetworkManager };
+
+struct BackendOptions {
+    // openconnect: the script that sets up addresses, routes and DNS.
+    std::string vpnc_script = "/etc/vpnc/vpnc-script";
+    // openconnect: the interface name; empty lets the system choose.
+    std::string interface_name;
+    // Polled while connecting; returning true gives up. Optional.
+    std::function<bool()> cancelled;
+};
+
+// "auto", "openconnect" or "networkmanager" (also "nm").
+const char* backend_name(Backend b);
+bool parse_backend(const std::string& name, Backend* out);
 
 // Validate a tunnel endpoint URL. Rules (all fail closed):
 //  - non-empty, no control characters;
@@ -143,6 +154,8 @@ class TunnelClient {
                  std::string* err = nullptr);
     void disconnect();  // idempotent
     bool connected() const { return connected_; }
+    // Connected, and the backend still says the tunnel is up.
+    bool alive() const { return connected_ && transport_ && transport_->connected(); }
 
     // Valid after a successful connect(). present==false when the gateway sent
     // no (or an empty) metadata document.

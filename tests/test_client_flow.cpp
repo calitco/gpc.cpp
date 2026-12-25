@@ -38,6 +38,7 @@ struct TunnelRecord {
     std::string cookie;
     std::string metadata_xml;
     bool refuse = false;
+    std::atomic<bool> up{true};  // cleared to drop the tunnel
     int connects = 0;
     int disconnects = 0;
 };
@@ -59,7 +60,7 @@ class FakeTransport : public tunnel::TunnelTransport {
         ++record_->disconnects;
         connected_ = false;
     }
-    bool connected() const override { return connected_; }
+    bool connected() const override { return connected_ && record_->up; }
     std::string session_metadata_xml() const override { return record_->metadata_xml; }
 
    private:
@@ -379,6 +380,25 @@ TEST(clientflow, args_default_origin_follows_the_server_finally_named) {
     CHECK_EQ(first.gateway.base_url, std::string("https://x"));
 }
 
+TEST(clientflow, args_tunnel_backend) {
+    ClientConfig cfg;
+    std::string err;
+    CHECK(parse_args({"gpclient", "--gateway", "h", "--browser-auth", "--tunnel", "nm",
+                      "--tunnel-proto", "ssl", "--vpnc-script", "/s", "--interface", "vpn0"},
+                     cfg, &err));
+    CHECK(cfg.tunnel_backend == gp::tunnel::Backend::NetworkManager);
+    CHECK_EQ(cfg.tunnel_cfg.proto, std::string("ssl"));
+    CHECK_EQ(cfg.backend_options.vpnc_script, std::string("/s"));
+    CHECK_EQ(cfg.backend_options.interface_name, std::string("vpn0"));
+    for (const auto& [flag, value] : std::vector<std::pair<std::string, std::string>>{
+             {"--tunnel", "wireguard"}, {"--tunnel-proto", "dtls"}}) {
+        ClientConfig bad;
+        CHECK(
+            !parse_args({"gpclient", "--gateway", "h", "--browser-auth", flag, value}, bad, &err));
+        CHECK(err.find(flag) != std::string::npos);
+    }
+}
+
 TEST(clientflow, args_of_the_old_protocol_are_refused) {
     for (const char* gone : {"--callback-return-path", "--callback-field"}) {
         ClientConfig cfg;
@@ -615,6 +635,30 @@ TEST(clientflow, failed_checks_are_reported_and_retried) {
     server.fail_checks = false;
     CHECK(wait_until([&] { return flow->session_checks() >= 1; }));
     CHECK(flow->hip_report_needed());
+}
+
+TEST(clientflow, a_tunnel_that_goes_down_is_reported) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.want_tunnel = true;
+    cfg.check_interval_s = 300;  // noticed long before the next session check
+    auto record = std::make_shared<TunnelRecord>();
+    auto flow = flow_for(cfg);
+    std::string err;
+    REQUIRE(flow->run_direct({"alice", "secret123"}, backend(record), &err));
+    std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+    CHECK(!flow->tunnel_lost());
+    record->up = false;
+    CHECK(wait_until([&] { return flow->tunnel_lost(); }));
+    CHECK(!flow->session_expired());
+    flow->stop();
+    CHECK_EQ(server.count("/ssl-vpn/logout.esp"), 1);
+    // A lost tunnel does not stand in the way of connecting again.
+    record->up = true;
+    CHECK(flow->run_direct({"alice", "secret123"}, backend(record), &err));
+    CHECK(!flow->tunnel_lost());
 }
 
 TEST(clientflow, a_session_that_cannot_be_used_is_logged_out) {

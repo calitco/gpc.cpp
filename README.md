@@ -1,15 +1,18 @@
 # gpc-cpp
 
-A GlobalProtect client core in C++: portal and gateway sign-in (password,
-second factor, or SAML through your browser), the tunnel configuration and the
-session around it. It has no tunnel data plane yet, and it has **not been
-tested against a real GlobalProtect deployment** (see "Notes & limitations").
+A GlobalProtect client in C++: portal and gateway sign-in (password, second
+factor, or SAML through your browser), then the VPN itself, through
+NetworkManager or libopenconnect. It has **not been tested against a real
+GlobalProtect deployment** (see "Notes & limitations").
 
 ```sh
 # Portal, password; a second factor is asked for if the server wants one.
-gpclient --portal vpn.example.com --user alice --password-on-stdin --no-tunnel
+# Runs as you: NetworkManager brings up the VPN.
+gpclient --portal vpn.example.com --user alice --password-on-stdin
 # SAML sign-in in your browser.
-gpclient --portal vpn.example.com --browser-auth --no-tunnel
+gpclient --portal vpn.example.com --browser-auth
+# As root, libopenconnect brings it up instead.
+sudo gpclient --portal vpn.example.com --user alice --password-on-stdin
 ```
 
 ## Opt-in switches (all lenient behavior is OFF by default)
@@ -46,12 +49,19 @@ is visible in the audit trail (the demo does this).
 ## Build & test
 
 ```sh
-cmake -B build -G Ninja            # requires: g++ >= 11, OpenSSL dev, libcurl dev
+# Fedora: the last three are optional, one per tunnel backend.
+sudo dnf install gcc-c++ cmake ninja-build openssl-devel libcurl-devel \
+    openconnect-devel NetworkManager-libnm-devel vpnc-script
+cmake -B build -G Ninja            # prints which backends it found
 ninja -C build
 ctest --test-dir build --output-on-failure
 ./build/gp_auth_demo               # end-to-end browser-auth flow simulation
 ./build/gpclient --help            # the end-to-end client (Wave H)
 ```
+
+`-DGPC_OPENCONNECT=ON` and `-DGPC_NETWORKMANAGER=ON` fail the configuration
+when a backend's library is missing instead of leaving it out. The tunnel tests,
+which need a disposable container, are in `tests/integration/`.
 
 ## Formatting
 
@@ -73,7 +83,7 @@ include/gp/  public headers (options, cert policy, auth server, callback
              listener, secrets, service key, http client, cookie store,
              html utils, ws, aead, json/xml parsers, service daemon,
              GlobalProtect wire formats, gateway client, tunnel client,
-             client flow)
+             tunnel backends, client flow)
 src/         implementation + internal POSIX socket helpers (net_common.*)
 tests/       one binary per area + tiny assertion framework (test_framework.h)
 examples/    gp_auth_demo — wires the whole flow together
@@ -94,20 +104,11 @@ apps/        gpclient — end-to-end client binary (Wave H)
   been run against OpenConnect's fake GlobalProtect server. It has not been run
   against a real portal or gateway.
 - Not implemented: client certificates, HIP report submission (the client says
-  so when the gateway asks for one), and SAML for servers that do not allow
-  sign-in through the default browser (that needs an embedded web view).
-- No tunnel data-plane backend is compiled in this build. Upstream
-  libopenconnect already speaks GlobalProtect; the reference project
-  (`yuezk/GlobalProtect-openconnect`, public) layers seven small patches on
-  top (app/OS version knobs, HIP-script arguments, session-metadata getters —
-  see `implementation.plan.md` §5.2). Building and wrapping that patched
-  library is deferred work, not a missing dependency. Until then `gpclient`
-  refuses to start, before sending any credential, unless `--no-tunnel` is
-  given; with it, the client signs in, fetches the tunnel configuration and
-  watches the session. A
-  production build injects a `TunnelTransport` implementation (see the tunnel
-  layer section) — the security policy around it is fully implemented and
-  tested either way.
+  so when the gateway asks for one; a gateway that enforces it may restrict
+  access), and SAML for servers that do not allow sign-in through the default
+  browser (that needs an embedded web view).
+- The tunnel is OpenConnect's (libopenconnect, or NetworkManager's OpenConnect
+  plugin). A build with neither backend can only sign in (`--no-tunnel`).
 - `gp::http::HttpClient` uses libcurl easy handles per call; a pooled/multi
   interface can be added without changing the security properties (timeouts,
   caps, and TLS verification are configured per handle).
@@ -184,26 +185,33 @@ Security properties:
 
 ## Tunnel layer (`gp::tunnel`)
 
-The security-relevant surface of the GlobalProtect tunnel data plane, decoupled
-from the actual backend. Upstream libopenconnect already speaks GlobalProtect;
-the reference project runs it with seven small public patches (see
-`implementation.plan.md` §5.2). This module therefore implements and
-unit-tests everything that is security-relevant **independent** of the
-backend:
+`TunnelClient` applies the security policy around a `TunnelTransport`. There are
+two, chosen with `--tunnel` (`gp/tunnel_backends.h`):
+
+| Backend | Used by default | How |
+|---|---|---|
+| `openconnect` | when run as root | libopenconnect in the client; `vpnc-script` sets up routes and DNS |
+| `networkmanager` | otherwise | NetworkManager's OpenConnect plugin, which runs openconnect as its own user |
+
+With NetworkManager nothing in this program runs with privileges, and the VPN
+appears in the desktop's network menu; switching it off there ends the client's
+session too. The connection is volatile and tied to the client, so it goes away
+when the client does. While it is up, NetworkManager holds the cookie in a
+root-only file under `/run` (memory).
+
+The policy around either backend:
 
 - **Endpoint validation** (`validate_tunnel_config`): https required (http only
   for `127.0.0.1` test servers), no embedded credentials, no control
   characters, proto must be `ipsec` or `dtls`. All failures are closed.
 - **The session cookie** handed to `TunnelTransport::connect` is the
-  `authcookie=…&portal=…&user=…` string libopenconnect accepts, so a backend
-  can pass it straight to `openconnect_set_cookie`.
-- **`CertPolicyCallback`** — the tunnel-level fix for finding C-1. A backend
-  MUST route every presented certificate through it (the exact function a fixed
-  OpenConnect `validate_peer_cert()` would call). The old shim returned "accept"
-  unconditionally; here the full `SecurityOptions` policy applies — strict by
-  default, optional pinning, audited opt-in — and every decision is recorded in
-  an audit trail (`TunnelClient::cert_decisions()`). A backend that cannot
-  enforce this is simply not built in, never silently weakened.
+  `authcookie=…&portal=…&user=…` string libopenconnect accepts.
+- **`CertPolicyCallback`** — the tunnel-level fix for finding C-1: the full
+  `SecurityOptions` policy (strict by default, pinning, audited opt-in), with
+  every decision recorded (`TunnelClient::cert_decisions()`). libopenconnect is
+  told to trust no certificate on its own, so each one goes through it;
+  NetworkManager's openconnect is pinned to the key of a certificate that passed
+  it.
 - **`SessionMetadata`** — a safe C++ port of the reference project's patch 0005
   (user / user-expires extraction). The audit flagged an apparent
   uninitialized-read there (verified non-issue); the port keeps that property
@@ -217,13 +225,10 @@ backend:
   one fail closed. This applies to tunnel TLS via the same verifier the
   callback uses.
 
-**Scope boundaries.** The production backend wraps (patched) libopenconnect and
-implements `TunnelTransport`; it is an integration seam, compiled in only when
-the library is available. Tests inject fakes, so the whole policy layer is
-exercised without any tunnel dependency: `test_tunnel_client` covers endpoint
-validation, metadata parsing (both expires attribute variants, DOCTYPE/size
-rejection, missing-attribute safety), cert-callback strict/pin/opt-in behavior,
-and client connect/reject/double-connect/RAII/concurrency.
+Unit tests use fake transports: `test_tunnel_client` covers endpoint validation,
+metadata parsing, the certificate callback and the client's state, and
+`test_client_flow` what happens when a tunnel fails or drops.
+`tests/integration/` drives the real backends end to end.
 
 ## End-to-end client flow (`gp::client`) and `gpclient`
 
@@ -254,12 +259,12 @@ gateway login            authentication cookie (portal cookies are handed on,
 tunnel configuration     assigned address and tunnel URL
   |
   v
-tunnel                   TunnelClient: cert policy on every presented cert
-  |                      (no backend in this build: refused before any
-  |                      credential is sent, unless --no-tunnel)
+tunnel                   TunnelClient: cert policy, then libopenconnect or
+  |                      NetworkManager (if neither can be used, refused before
+  |                      any credential is sent, unless --no-tunnel)
   v
-session                  checked every --check-interval-s until Ctrl-C, then
-                         logged out
+session                  checked every --check-interval-s until Ctrl-C or the
+                         tunnel drops, then disconnected and logged out
 ```
 
 A session that was opened is also logged out when a later step fails.
@@ -303,7 +308,6 @@ Security properties:
   decisions, session checks. Trace lines are **metadata only** (M-3): never
   credentials, cookie values, query strings or sign-in links.
 
-**Scope boundaries.** `gpclient` signs in, fetches the tunnel configuration and
-watches the session; it does not implement the IPsec/DTLS data plane (see the
-tunnel layer section for the seam). The tests run against a fake portal and
-gateway on loopback (`tests/gp_test_server.h`).
+**Scope boundaries.** The tunnel protocol itself is OpenConnect's. The unit
+tests run against a fake portal and gateway on loopback
+(`tests/gp_test_server.h`).

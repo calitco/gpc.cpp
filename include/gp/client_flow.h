@@ -63,6 +63,9 @@ struct ClientConfig {
     // portal ranks best.
     std::string portal_gateway;  // --portal-gateway
     tunnel::TunnelConfig tunnel_cfg;
+    // Which backend the CLI builds; library callers pass their own factory.
+    tunnel::Backend tunnel_backend = tunnel::Backend::Automatic;  // --tunnel
+    tunnel::BackendOptions backend_options;                       // --vpnc-script
     std::string cookie_dir;  // empty = gp::cookies::Store::default_dir()
 
     // Direct-credentials inputs (browser_auth mode ignores them).
@@ -145,6 +148,9 @@ class ClientFlow {
     bool session_expired() const;
     // The gateway asked for a HIP report, which this client does not send.
     bool hip_report_needed() const;
+    // The tunnel went down by itself (or was switched off outside the client);
+    // checking has stopped. Call stop() to log out.
+    bool tunnel_lost() const;
 
    private:
     struct Impl;
