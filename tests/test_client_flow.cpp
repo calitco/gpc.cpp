@@ -1000,6 +1000,106 @@ TEST(clientflow, closing_or_losing_the_login_window_cancels) {
     CHECK(err.find("cannot run the sign-in window") != std::string::npos);
 }
 
+// A password prompt that counts how often it is shown.
+std::function<std::optional<Credentials>(const std::string&)> ask_for(const std::string& password,
+                                                                      int* asked) {
+    return [password, asked](const std::string&) {
+        ++*asked;
+        return std::optional<Credentials>(Credentials{"alice", password});
+    };
+}
+
+TEST(clientflow, run_asks_the_server_then_the_user) {
+    for (const bool saml : {false, true}) {
+        FakeGlobalProtect server;
+        server.gateway_saml = saml ? "REDIRECT" : "";
+        REQUIRE(server.start());
+        TempDir dir;
+        ClientConfig cfg = make_cfg(server, dir);
+        int asked = 0;
+        cfg.ask_password = ask_for("secret123", &asked);
+        cfg.embedded_view = true;
+        auto flow = flow_for(cfg);
+        std::string err;
+        REQUIRE(flow->run(nullptr, browser(good_link()), &err));
+        CHECK_EQ(asked, saml ? 0 : 1);
+        CHECK_EQ(flow->user(), std::string("alice"));
+        REQUIRE(flow->session_expires().has_value());
+        const auto left = *flow->session_expires() - std::chrono::system_clock::now();
+        CHECK(left > std::chrono::hours(23) && left <= std::chrono::hours(24));
+        // A web view of its own does not ask for a default-browser sign-in.
+        const auto prelogin = server.last("/ssl-vpn/prelogin.esp");
+        CHECK(!prelogin.has("default-browser"));
+        CHECK_EQ(prelogin.field("cas-support"), std::string("yes"));
+    }
+}
+
+TEST(clientflow, run_cancels_when_the_password_is_not_given) {
+    FakeGlobalProtect server;
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.ask_password = [](const std::string&) { return std::optional<Credentials>(); };
+    std::string err;
+    CHECK(!flow_for(cfg)->run(nullptr, nullptr, &err));
+    CHECK(err.find("cancelled") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 0);
+}
+
+TEST(clientflow, run_turns_to_saml_when_the_gateway_refuses_the_portal_password) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    int asked = 0, sign_ins = 0;
+    cfg.ask_password = ask_for("secret123", &asked);
+    auto flow = flow_for(cfg);
+    std::string err;
+    REQUIRE(flow->run(nullptr, browser(good_link(), &sign_ins), &err));
+    CHECK_EQ(asked, 1);
+    CHECK_EQ(sign_ins, 1);
+    const auto logins = server.to("/ssl-vpn/login.esp");
+    REQUIRE(logins.size() == 2);
+    CHECK(logins[1].field("passwd").empty());  // not sent a second time
+}
+
+TEST(clientflow, gateway_can_be_chosen) {
+    FakeGlobalProtect server;
+    server.gateway_names = {"East", "West"};
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.use_portal = true;
+    std::vector<std::string> offered;
+    size_t suggestion = 99;
+    std::optional<size_t> answer = 0;
+    cfg.choose_gateway = [&](const std::vector<gp::protocol::GatewayEntry>& gateways,
+                             size_t suggested) {
+        offered.clear();
+        for (const auto& g : gateways)
+            offered.push_back(g.name);
+        suggestion = suggested;
+        return answer;
+    };
+    std::string err;
+    auto flow = flow_for(cfg);
+    REQUIRE(flow->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(offered == (std::vector<std::string>{"East", "West"}));
+    CHECK_EQ(suggestion, size_t{1});  // the portal ranks West best
+
+    answer.reset();
+    CHECK(!flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(err.find("no gateway chosen") != std::string::npos);
+    CHECK_EQ(server.count("/ssl-vpn/login.esp"), 1);
+
+    offered.clear();
+    cfg.portal_gateway = "East";  // named: not asked
+    CHECK(flow_for(cfg)->run_direct({"alice", "secret123"}, nullptr, &err));
+    CHECK(offered.empty());
+}
+
 TEST(clientflow, interrupted_cancels_the_browser_wait) {
     FakeGlobalProtect server;
     server.gateway_saml = "REDIRECT";

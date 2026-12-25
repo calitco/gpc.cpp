@@ -21,6 +21,7 @@ using gp::gateway::Credential;
 using gp::gateway::GatewayClient;
 using gp::gateway::GatewayConfig;
 using gp::gateway::LoginStatus;
+using gp::gateway::SignInStyle;
 using gp::protocol::Interface;
 using gp::test::FakeGlobalProtect;
 
@@ -144,7 +145,7 @@ TEST(gateway_flow, prelogin_login_connect_check_logout) {
     std::string err;
 
     gp::protocol::Prelogin prelogin;
-    REQUIRE(c->prelogin(Interface::Gateway, false, &prelogin, &err));
+    REQUIRE(c->prelogin(Interface::Gateway, SignInStyle::Password, &prelogin, &err));
     CHECK(!prelogin.saml());
     CHECK_EQ(prelogin.region, std::string("US"));
     const auto pre = server.last("/ssl-vpn/prelogin.esp");
@@ -218,7 +219,7 @@ TEST(gateway_flow, portal_lists_gateways_and_sets_the_app_version) {
     std::string err;
 
     gp::protocol::Prelogin prelogin;
-    REQUIRE(c->prelogin(Interface::Portal, false, &prelogin, &err));
+    REQUIRE(c->prelogin(Interface::Portal, SignInStyle::Password, &prelogin, &err));
     CHECK_EQ(server.count("/global-protect/prelogin.esp"), 1);
     gp::protocol::PortalConfig portal;
     Challenge challenge;
@@ -268,7 +269,7 @@ TEST(gateway_flow, saml_prelogin_and_token_login_fields) {
     auto c = client_for(server, dir);
     std::string err;
     gp::protocol::Prelogin prelogin;
-    REQUIRE(c->prelogin(Interface::Gateway, true, &prelogin, &err));
+    REQUIRE(c->prelogin(Interface::Gateway, SignInStyle::Browser, &prelogin, &err));
     CHECK(prelogin.saml());
     CHECK(prelogin.saml_default_browser);
     const auto pre = server.last("/ssl-vpn/prelogin.esp");
@@ -384,13 +385,13 @@ TEST(gateway_fail, prelogin_follows_same_origin_redirects_only) {
     auto c = client_for(server, dir);
     gp::protocol::Prelogin prelogin;
     std::string err;
-    CHECK(c->prelogin(Interface::Gateway, false, &prelogin, &err));
+    CHECK(c->prelogin(Interface::Gateway, SignInStyle::Password, &prelogin, &err));
 
     for (const char* bad : {"https://evil.example.com/ssl-vpn/prelogin.esp", "//evil.example.com/x",
                             "javascript:alert(1)"}) {
         location = bad;
         err.clear();
-        CHECK(!c->prelogin(Interface::Gateway, false, &prelogin, &err));
+        CHECK(!c->prelogin(Interface::Gateway, SignInStyle::Password, &prelogin, &err));
         CHECK(!err.empty());
     }
 }
@@ -416,7 +417,7 @@ TEST(gateway_fail, prelogin_explains_what_is_wrong) {
         auto c = client_for(server, dir);
         gp::protocol::Prelogin prelogin;
         std::string err;
-        CHECK(!c->prelogin(Interface::Portal, false, &prelogin, &err));
+        CHECK(!c->prelogin(Interface::Portal, SignInStyle::Password, &prelogin, &err));
         CHECK(err.find(text) != std::string::npos);
     }
 }
@@ -497,7 +498,7 @@ TEST(gateway, traces_carry_no_secrets) {
         auto c = client_for(server, dir);
         std::string err;
         gp::protocol::Prelogin prelogin;
-        CHECK(c->prelogin(Interface::Portal, false, &prelogin, &err));
+        CHECK(c->prelogin(Interface::Portal, SignInStyle::Password, &prelogin, &err));
         gp::protocol::PortalConfig portal;
         Challenge challenge;
         CHECK(c->portal_config(password(), &portal, &challenge, &err) == LoginStatus::Accepted);

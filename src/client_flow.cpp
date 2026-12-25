@@ -159,6 +159,8 @@ struct ClientFlow::Impl {
 
     // What the last run obtained; outlives the logout.
     std::string gateway_name;
+    std::string user;
+    std::optional<std::chrono::system_clock::time_point> expires;
     std::string app_version;  // as reported by the portal
     std::string endpoint;
     protocol::TunnelSettings settings;
@@ -251,6 +253,8 @@ bool ClientFlow::prepare(const TransportFactory& factory,
         return false;
     im.gw->forget_cookies();  // HTTP cookies last one run, as in the official client
     im.gateway_name = im.cfg.gateway.gateway_host;
+    im.user.clear();
+    im.expires.reset();
     im.app_version.clear();
     im.endpoint.clear();
     im.settings = {};
@@ -272,22 +276,47 @@ bool ClientFlow::interrupted(std::string* err) const {
 
 bool ClientFlow::run_direct(const Credentials& creds, TransportFactory transport,
                             std::string* err) {
-    std::unique_ptr<tunnel::TunnelTransport> backend;
-    if (!prepare(transport, &backend, err) || interrupted(err))
-        return false;
+    Methods methods;
+    methods.password = [&creds] { return std::optional<Credentials>(creds); };
     GP_TRACE("flow: direct auth for user '", creds.username, "'");
-    if (!password_sign_in(creds, err))
-        return false;
-    return finish(std::move(backend), err);
+    return run_with(std::move(transport), methods, err);
 }
 
 bool ClientFlow::run_browser_auth(TransportFactory transport, const SignInHook& on_sign_in,
                                   std::string* err) {
+    Methods methods;
+    methods.saml = &on_sign_in;
+    methods.style = saml_style();
+    GP_TRACE("flow: browser auth");
+    return run_with(std::move(transport), methods, err);
+}
+
+bool ClientFlow::run(TransportFactory transport, const SignInHook& on_sign_in, std::string* err) {
+    Methods methods;
+    std::optional<Credentials> entered;  // asked once, for the portal and gateway
+    if (impl_->cfg.ask_password) {
+        methods.password = [this, &entered] {
+            if (!entered)
+                entered = impl_->cfg.ask_password(impl_->gw->config().gateway_host);
+            return entered;
+        };
+    }
+    methods.saml = &on_sign_in;
+    methods.style = saml_style();
+    return run_with(std::move(transport), methods, err);
+}
+
+gateway::SignInStyle ClientFlow::saml_style() const {
+    return impl_->cfg.embedded_view || !impl_->cfg.login_window.empty()
+               ? gateway::SignInStyle::Window
+               : gateway::SignInStyle::Browser;
+}
+
+bool ClientFlow::run_with(TransportFactory transport, const Methods& methods, std::string* err) {
     std::unique_ptr<tunnel::TunnelTransport> backend;
     if (!prepare(transport, &backend, err) || interrupted(err))
         return false;
-    GP_TRACE("flow: browser auth");
-    if (!browser_sign_in(on_sign_in, err))
+    if (!sign_in(methods, err))
         return false;
     return finish(std::move(backend), err);
 }
@@ -349,6 +378,16 @@ bool ClientFlow::use_gateway(const protocol::PortalConfig& portal, const std::st
             *err = "the portal has no gateway '" + im.cfg.portal_gateway + "'; it lists: " + names;
         return false;
     }
+    if (im.cfg.portal_gateway.empty() && im.cfg.choose_gateway && portal.gateways.size() > 1) {
+        const auto suggested = static_cast<size_t>(entry - portal.gateways.data());
+        const std::optional<size_t> picked = im.cfg.choose_gateway(portal.gateways, suggested);
+        if (!picked || *picked >= portal.gateways.size()) {
+            if (err)
+                *err = "no gateway chosen";
+            return false;
+        }
+        entry = &portal.gateways[*picked];
+    }
     gateway::GatewayConfig config = im.cfg.gateway;
     config.gateway_host = entry->address;
     // The portal's scheme: https, or http for a loopback test portal.
@@ -368,112 +407,102 @@ bool ClientFlow::use_gateway(const protocol::PortalConfig& portal, const std::st
     return true;
 }
 
-bool ClientFlow::password_sign_in(const Credentials& creds, std::string* err) {
-    using gateway::LoginStatus;
+bool ClientFlow::credential_for(protocol::Interface which, const Methods& methods,
+                                gateway::Credential* cred, std::string* region, bool* used_saml,
+                                std::string* err) {
     auto& im = *impl_;
     auto fail = [err](const std::string& msg) {
         if (err)
             *err = msg;
         return false;
     };
-    const auto which =
-        im.cfg.use_portal ? protocol::Interface::Portal : protocol::Interface::Gateway;
     const std::string server = protocol::interface_name(which);
-
     std::string step_err;
     protocol::Prelogin prelogin;
     GP_TRACE("flow: prelogin");
-    if (!im.gw->prelogin(which, false, &prelogin, &step_err))
+    if (!im.gw->prelogin(which, methods.style, &prelogin, &step_err))
         return fail("prelogin: " + step_err);
-    if (prelogin.saml())
-        return fail("the " + server + " signs in through SAML; use --browser-auth");
-
-    gateway::Credential cred;
-    cred.username = creds.username;
-    cred.secret = creds.password;
-    GP_TRACE("flow: login");
-    const LoginRequest gateway_login = [&im](const gateway::Credential& c, gateway::Challenge* ch,
-                                             std::string* e) { return im.gw->login(c, ch, e); };
-
-    if (im.cfg.use_portal) {
-        protocol::PortalConfig portal;
-        bool challenged = false;
-        const LoginRequest portal_login = [&im, &portal](const gateway::Credential& c,
-                                                         gateway::Challenge* ch, std::string* e) {
-            return im.gw->portal_config(c, &portal, ch, e);
-        };
-        if (answer_challenges(cred, portal_login, &challenged, err) != LoginStatus::Accepted ||
-            !use_gateway(portal, prelogin.region, err))
+    *region = prelogin.region;
+    *used_saml = prelogin.saml();
+    *cred = {};
+    if (prelogin.saml()) {
+        if (!methods.saml)
+            return fail("the " + server + " signs in through SAML; use --browser-auth");
+        protocol::SamlResult result;
+        if (!browser_round(prelogin, *methods.saml, &result, err))
             return false;
-        cred.portal_userauthcookie = portal.userauthcookie;
-        cred.portal_prelogonuserauthcookie = portal.prelogon_userauthcookie;
-        // The portal's cookies, or a password it took without a second factor,
-        // go straight to the gateway. A one-time code cannot be used twice, so
-        // otherwise the gateway is asked how to sign in.
-        if (challenged && portal.userauthcookie.empty() && portal.prelogon_userauthcookie.empty()) {
-            if (!im.gw->prelogin(protocol::Interface::Gateway, false, &prelogin, &step_err))
-                return fail("prelogin: " + step_err);
-            if (prelogin.saml())
-                return fail("the gateway signs in through SAML; use --browser-auth");
-        }
+        cred->username = result.username;
+        cred->secret_field = result.field;
+        cred->secret = result.value;
+        return true;
     }
-    return answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+    if (!methods.password) {
+        return fail("the " + server +
+                    " asks for a password, not a SAML sign-in; use --user with "
+                    "--password-on-stdin, or --credentials-file");
+    }
+    const std::optional<Credentials> creds = methods.password();
+    if (!creds)
+        return fail("sign-in cancelled");
+    cred->username = creds->username;
+    cred->secret = creds->password;
+    return true;
 }
 
-bool ClientFlow::browser_sign_in(const SignInHook& on_sign_in, std::string* err) {
+bool ClientFlow::sign_in(const Methods& methods, std::string* err) {
     using gateway::LoginStatus;
     auto& im = *impl_;
-    auto fail = [err](const std::string& msg) {
-        if (err)
-            *err = msg;
-        return false;
-    };
-    // prelogin, the browser, and the credential it yields.
-    auto sign_in_at = [&](protocol::Interface which, std::string* region,
-                          gateway::Credential* cred) {
-        std::string step_err;
-        protocol::Prelogin prelogin;
-        GP_TRACE("flow: prelogin");
-        if (!im.gw->prelogin(which, true, &prelogin, &step_err))
-            return fail("prelogin: " + step_err);
-        if (!prelogin.saml()) {
-            return fail(std::string("the ") + protocol::interface_name(which) +
-                        " asks for a password, not a SAML sign-in; use --user with "
-                        "--password-on-stdin, or --credentials-file");
-        }
-        protocol::SamlResult saml;
-        if (!browser_round(prelogin, on_sign_in, &saml, err))
-            return false;
-        *region = prelogin.region;
-        *cred = {};
-        cred->username = saml.username;
-        cred->secret_field = saml.field;
-        cred->secret = saml.value;
-        return true;
-    };
-
     const LoginRequest gateway_login = [&im](const gateway::Credential& c, gateway::Challenge* ch,
                                              std::string* e) { return im.gw->login(c, ch, e); };
-    std::string region;
+    auto log_in = [&](const gateway::Credential& cred) {
+        GP_TRACE("flow: login");
+        return answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+    };
     gateway::Credential cred;
+    std::string region;
+    bool saml = false;
     if (!im.cfg.use_portal) {
-        return sign_in_at(protocol::Interface::Gateway, &region, &cred) &&
-               answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+        return credential_for(protocol::Interface::Gateway, methods, &cred, &region, &saml, err) &&
+               log_in(cred);
     }
 
-    if (!sign_in_at(protocol::Interface::Portal, &region, &cred))
+    if (!credential_for(protocol::Interface::Portal, methods, &cred, &region, &saml, err))
         return false;
     protocol::PortalConfig portal;
+    bool challenged = false;
     const LoginRequest portal_login = [&im, &portal](const gateway::Credential& c,
                                                      gateway::Challenge* ch, std::string* e) {
         return im.gw->portal_config(c, &portal, ch, e);
     };
-    if (answer_challenges(cred, portal_login, nullptr, err) != LoginStatus::Accepted ||
+    if (answer_challenges(cred, portal_login, &challenged, err) != LoginStatus::Accepted ||
         !use_gateway(portal, region, err))
         return false;
 
-    // The portal's cookie spares a second sign-in, if the gateway accepts it.
-    if (!portal.userauthcookie.empty() || !portal.prelogon_userauthcookie.empty()) {
+    const bool has_cookie =
+        !portal.userauthcookie.empty() || !portal.prelogon_userauthcookie.empty();
+    if (!saml && (!challenged || has_cookie)) {
+        // The portal's cookies, or a password it took without a second factor,
+        // go straight to the gateway.
+        cred.portal_userauthcookie = portal.userauthcookie;
+        cred.portal_prelogonuserauthcookie = portal.prelogon_userauthcookie;
+        GP_TRACE("flow: login");
+        const LoginStatus status = answer_challenges(cred, gateway_login, nullptr, err);
+        if (status != LoginStatus::Rejected || !methods.saml)
+            return status == LoginStatus::Accepted;
+        // The gateway may sign in through SAML instead. Only that is tried: a
+        // password that was refused is not sent again.
+        const std::string rejection = err ? *err : "";
+        Methods saml_only = methods;
+        saml_only.password = nullptr;
+        std::string second;
+        if (credential_for(protocol::Interface::Gateway, saml_only, &cred, &region, &saml, &second))
+            return log_in(cred);
+        if (err)
+            *err = saml ? second : rejection;
+        return false;
+    }
+    if (saml && has_cookie) {
+        // The portal's cookie spares a second sign-in, if the gateway takes it.
         gateway::Credential handed_on;
         handed_on.username = cred.username;
         const bool user_cookie = !portal.userauthcookie.empty();
@@ -487,8 +516,9 @@ bool ClientFlow::browser_sign_in(const SignInHook& on_sign_in, std::string* err)
             return status == LoginStatus::Accepted;
         GP_TRACE("flow: the gateway did not take the portal's cookie");
     }
-    return sign_in_at(protocol::Interface::Gateway, &region, &cred) &&
-           answer_challenges(cred, gateway_login, nullptr, err) == LoginStatus::Accepted;
+    // A one-time code cannot be used twice: the gateway is asked how to sign in.
+    return credential_for(protocol::Interface::Gateway, methods, &cred, &region, &saml, err) &&
+           log_in(cred);
 }
 
 bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInHook& on_sign_in,
@@ -652,6 +682,11 @@ bool ClientFlow::finish(std::unique_ptr<tunnel::TunnelTransport> backend, std::s
     }
     im.endpoint = im.gw->tunnel_endpoint();
     im.settings = im.gw->tunnel_settings();
+    im.user = im.gw->auth_cookie().user;
+    if (im.settings.lifetime_s > 0) {
+        im.expires =
+            std::chrono::system_clock::now() + std::chrono::seconds(im.settings.lifetime_s);
+    }
 
     if (interrupted(err))
         return false;
@@ -761,6 +796,14 @@ const std::string& ClientFlow::tunnel_endpoint() const {
 
 const std::string& ClientFlow::gateway_name() const {
     return impl_->gateway_name;
+}
+
+const std::string& ClientFlow::user() const {
+    return impl_->user;
+}
+
+std::optional<std::chrono::system_clock::time_point> ClientFlow::session_expires() const {
+    return impl_->expires;
 }
 
 const protocol::TunnelSettings& ClientFlow::tunnel_settings() const {

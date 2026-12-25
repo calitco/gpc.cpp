@@ -25,6 +25,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <istream>
@@ -33,6 +34,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "gp/auth_server.h"
 #include "gp/callback_listener.h"
@@ -92,6 +94,17 @@ struct ClientConfig {
     std::function<bool()> interrupted;
     // Answers a second-factor prompt; nullopt gives up. Optional.
     std::function<std::optional<std::string>(const std::string& prompt)> ask;
+    // run(): asks for the user name and password for `server`, when it wants
+    // them; nullopt cancels.
+    std::function<std::optional<Credentials>(const std::string& server)> ask_password;
+    // Picks one of the portal's gateways, given as an index; `suggested` is the
+    // portal's best. nullopt cancels. Not asked when portal_gateway names one,
+    // or there is only one. Optional.
+    std::function<std::optional<size_t>(const std::vector<protocol::GatewayEntry>& gateways,
+                                        size_t suggested)>
+        choose_gateway;
+    // The caller shows SAML sign-ins in a web view of its own.
+    bool embedded_view = false;
     // A sign-in link the user has pasted, once there is one. Polled during the
     // browser sign-in. Optional.
     std::function<std::optional<std::string>()> poll_sign_in_link;
@@ -138,6 +151,11 @@ class ClientFlow {
     bool run_browser_auth(TransportFactory transport, const SignInHook& on_sign_in = nullptr,
                           std::string* err = nullptr);
 
+    // Whichever the server asks for: a password from cfg.ask_password, or a
+    // SAML sign-in as above.
+    bool run(TransportFactory transport, const SignInHook& on_sign_in = nullptr,
+             std::string* err = nullptr);
+
     // Stop checking the session, disconnect and log out. Idempotent. Not to be
     // called while a run_*() is executing: use ClientConfig::interrupted.
     void stop();
@@ -146,6 +164,9 @@ class ClientFlow {
     const tunnel::SessionMetadata* metadata() const;
     const std::string& tunnel_endpoint() const;
     const std::string& gateway_name() const;  // the gateway that was used
+    const std::string& user() const;          // as the gateway knows the user
+    // When the gateway says the session ends, if it does.
+    std::optional<std::chrono::system_clock::time_point> session_expires() const;
     const protocol::TunnelSettings& tunnel_settings() const;
 
     int session_checks() const;  // successful checks so far
@@ -170,8 +191,20 @@ class ClientFlow {
                  std::unique_ptr<tunnel::TunnelTransport>* transport, std::string* err);
     bool interrupted(std::string* err) const;
 
-    bool password_sign_in(const Credentials& creds, std::string* err);
-    bool browser_sign_in(const SignInHook& on_sign_in, std::string* err);
+    // What a run can sign in with.
+    struct Methods {
+        // Empty when there is no password to offer.
+        std::function<std::optional<Credentials>()> password;
+        const SignInHook* saml = nullptr;  // null when SAML is not possible
+        gateway::SignInStyle style = gateway::SignInStyle::Password;
+    };
+    bool run_with(TransportFactory transport, const Methods& methods, std::string* err);
+    bool sign_in(const Methods& methods, std::string* err);
+    // Ask `which` server how to sign in, and get the credential that way.
+    bool credential_for(protocol::Interface which, const Methods& methods,
+                        gateway::Credential* cred, std::string* region, bool* used_saml,
+                        std::string* err);
+    gateway::SignInStyle saml_style() const;
     // Show one SAML sign-in to the user and wait for its result.
     bool browser_round(const protocol::Prelogin& prelogin, const SignInHook& on_sign_in,
                        protocol::SamlResult* out, std::string* err);
