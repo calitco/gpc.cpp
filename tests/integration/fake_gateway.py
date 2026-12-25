@@ -7,8 +7,13 @@ only; see tests/integration/README.md.
 
 SIGUSR1 drops every tunnel and rejects the cookie from then on, as a gateway
 ending the session would. After SIGUSR2, tunnel requests are never answered.
+
+With --saml, sign-in goes through an identity provider on its own port (and
+certificate): a password page, then a second factor, then back to the gateway's
+ACS, which reports the result the way --saml-result says.
 """
 import argparse
+import base64
 import http.server
 import signal
 import socket
@@ -21,6 +26,8 @@ import urllib.parse
 
 USER, PASSWORD = "alice", "secret123"
 AUTHCOOKIE = "0123456789abcdef0123456789abcdef"
+PRELOGIN_COOKIE, SAML_USER, MFA_CODE = "prelogin-7c1e9a", "carol", "246810"
+saml = argparse.Namespace(mode="off", result="headers", idp="", acs="")
 CLIENT_IP, TUNNEL_PEER = "10.9.8.7", "10.9.8.1"
 INTRANET_NAME = "intranet.corp.example"
 MAGIC = 0x1A2B3C4D
@@ -102,18 +109,23 @@ class Handler(socketserver.BaseRequestHandler):
             data += chunk
         return data
 
-    def reply(self, status, body, content_type="text/xml"):
+    def reply(self, status, body, content_type="text/xml", headers=""):
         body = body.encode()
         self.request.sendall(
-            f"HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n"
+            f"HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\n{headers}"
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
 
-    def handle(self):
+    def page(self, body, headers=""):
+        self.reply(200, f"<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head>"
+                        f"<body style=\"font-family:sans-serif;margin:4em\">{body}</body></html>",
+                   "text/html; charset=utf-8", headers)
+
+    def read_request(self):
         head = b""
         while b"\r\n\r\n" not in head:
             chunk = self.request.recv(1)
             if not chunk:
-                return
+                return None
             head += chunk
         lines = head.decode("latin-1").split("\r\n")
         method, target = lines[0].split(" ")[:2]
@@ -122,17 +134,32 @@ class Handler(socketserver.BaseRequestHandler):
         query = dict(urllib.parse.parse_qsl(url.query))
         length = int(headers.get("Content-Length", 0))
         form = dict(urllib.parse.parse_qsl(self.read_exactly(length).decode())) if length else {}
+        return method, url, query, form
+
+    def handle(self):
+        request = self.read_request()
+        if request is None:
+            return
+        method, url, query, form = request
         log("REQ", method, url.path)
         cookie_ok = not revoked.is_set() and \
             (form.get("authcookie") or query.get("authcookie")) == AUTHCOOKIE
 
         if url.path.endswith("/prelogin.esp"):
-            self.reply(200, "<prelogin-response><status>Success</status><region>US</region>"
-                            "</prelogin-response>")
+            self.reply(200, "<prelogin-response><status>Success</status><region>US</region>" +
+                       saml_prelogin() + "</prelogin-response>")
+        elif url.path == "/SAML20/SP/ACS" and saml.mode != "off" and method == "POST":
+            self.saml_result(form.get("SAMLResponse", ""))
         elif url.path == "/ssl-vpn/login.esp":
-            if (form.get("user"), form.get("passwd")) != (USER, PASSWORD):
-                return self.reply(512, "Invalid username or password", "text/plain")
-            args = ["", AUTHCOOKIE, "persistent", "Portal", USER, "auth", "vsys1", "corp", "", "",
+            if saml.mode == "off":
+                user = form.get("user")
+                if (user, form.get("passwd")) != (USER, PASSWORD):
+                    return self.reply(512, "Invalid username or password", "text/plain")
+            else:
+                user = form.get("user")
+                if (user, form.get("prelogin-cookie")) != (SAML_USER, PRELOGIN_COOKIE):
+                    return self.reply(512, "Invalid username or password", "text/plain")
+            args = ["", AUTHCOOKIE, "persistent", "Portal", user, "auth", "vsys1", "corp", "", "",
                     "", "", "tunnel", "-1", "4100", "", "", "", ""]
             self.reply(200, "<jnlp><application-desc>" +
                        "".join(f"<argument>{a}</argument>" for a in args) +
@@ -162,6 +189,21 @@ class Handler(socketserver.BaseRequestHandler):
             self.tunnel()
         else:
             self.reply(404, "not found", "text/plain")
+
+    def saml_result(self, user):
+        result = (f"<saml-auth-status>1</saml-auth-status><saml-username>{user}</saml-username>"
+                  f"<prelogin-cookie>{PRELOGIN_COOKIE}</prelogin-cookie>")
+        if saml.result == "headers":
+            self.page("<p>Login Successful!</p>",
+                      f"saml-auth-status: 1\r\nsaml-username: {user}\r\n"
+                      f"prelogin-cookie: {PRELOGIN_COOKIE}\r\n")
+        elif saml.result == "comment":
+            self.page(f"<p>Login Successful!</p><!-- {result} -->")
+        else:  # the default-browser ending
+            link = "globalprotectcallback:" + base64.b64encode(
+                f"<html><!-- {result} --></html>".encode()).decode()
+            self.page(f"<p><a href=\"{link}\">Continue</a></p>"
+                      f"<script>location.href=\"{link}\"</script>")
 
     def tunnel(self):
         """Frames: magic, ethertype, length, 1, 0, then one packet."""
@@ -198,13 +240,64 @@ class Handler(socketserver.BaseRequestHandler):
             log("TUNNEL closed")
 
 
+def saml_prelogin():
+    if saml.mode == "off":
+        return ""
+    if saml.mode == "redirect":
+        request = f"{saml.idp}/sso?SAMLRequest=abc"
+        method = "REDIRECT"
+    else:
+        request = (f"<html><body onload=\"document.forms[0].submit()\"><form method=\"POST\" "
+                   f"action=\"{saml.idp}/sso\"><input type=\"hidden\" name=\"SAMLRequest\" "
+                   f"value=\"abc\"></form></body></html>")
+        method = "POST"
+    return (f"<saml-auth-method>{method}</saml-auth-method><saml-request>"
+            f"{base64.b64encode(request.encode()).decode()}</saml-request>")
+
+
+class Provider(Handler):
+    """The identity provider: password, then a second factor."""
+
+    def handle(self):
+        request = self.read_request()
+        if request is None:
+            return
+        method, url, _, form = request
+        log("IDP", method, url.path)
+        # Result headers from anywhere but the gateway must be ignored.
+        spoof = ("saml-auth-status: 1\r\nsaml-username: mallory\r\n"
+                 "prelogin-cookie: spoofed\r\n")
+        field = "font-size:1.5em;margin:0.3em 0;display:block"
+        if url.path == "/sso":
+            self.page(f"<h1>Example Identity Provider</h1><form method=\"post\" action=\"/login\">"
+                      f"<input name=\"username\" placeholder=\"User\" autofocus style=\"{field}\">"
+                      f"<input name=\"password\" type=\"password\" placeholder=\"Password\" "
+                      f"style=\"{field}\"><button style=\"{field}\">Sign in</button></form>",
+                      spoof)
+        elif url.path == "/login" and method == "POST":
+            if (form.get("username"), form.get("password")) != (SAML_USER, PASSWORD):
+                return self.page("<h1>Wrong password</h1>")
+            self.page(f"<h1>Verify it's you</h1><form method=\"post\" action=\"/mfa\">"
+                      f"<input type=\"hidden\" name=\"user\" value=\"{SAML_USER}\">"
+                      f"<input name=\"code\" placeholder=\"Code\" autofocus style=\"{field}\">"
+                      f"<button style=\"{field}\">Verify</button></form>")
+        elif url.path == "/mfa" and method == "POST":
+            if form.get("code") != MFA_CODE:
+                return self.page("<h1>Wrong code</h1>")
+            self.page(f"<form method=\"post\" action=\"{saml.acs}\"><input type=\"hidden\" "
+                      f"name=\"SAMLResponse\" value=\"{form.get('user')}\"></form>"
+                      f"<script>document.forms[0].submit()</script>")
+        else:
+            self.reply(404, "not found", "text/plain")
+
+
 class Server(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address, context):
+    def __init__(self, address, context, handler=Handler):
         self.context = context
-        super().__init__(address, Handler)
+        super().__init__(address, handler)
 
     def get_request(self):
         sock, address = super().get_request()
@@ -228,11 +321,24 @@ def main():
     parser.add_argument("--port", type=int, default=8443)
     parser.add_argument("--cert", required=True)
     parser.add_argument("--key", required=True)
+    parser.add_argument("--saml", choices=["off", "redirect", "post"], default="off")
+    parser.add_argument("--saml-result", choices=["headers", "comment", "link"], default="headers")
+    parser.add_argument("--idp-port", type=int, default=8444)
+    parser.add_argument("--idp-cert")
+    parser.add_argument("--idp-key")
     args = parser.parse_args()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.cert, args.key)
     signal.signal(signal.SIGUSR1, drop_tunnels)
     signal.signal(signal.SIGUSR2, lambda *_: stalling.set())
+    saml.mode, saml.result = args.saml, args.saml_result
+    saml.idp = f"https://{args.listen}:{args.idp_port}"
+    saml.acs = f"https://{args.listen}:{args.port}/SAML20/SP/ACS"
+    if args.saml != "off":
+        idp_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        idp_context.load_cert_chain(args.idp_cert or args.cert, args.idp_key or args.key)
+        provider = Server((args.listen, args.idp_port), idp_context, Provider)
+        threading.Thread(target=provider.serve_forever, daemon=True).start()
     with Server((args.listen, args.port), context) as server:
         log("LISTENING", args.listen, args.port)
         server.serve_forever(poll_interval=0.1)

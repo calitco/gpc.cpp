@@ -1,4 +1,6 @@
-# Tunnel integration tests
+# Integration tests
+
+## Tunnel
 
 `tunnel_test.sh` brings up a real VPN through both tunnel backends against
 `fake_gateway.py`, and checks the interface, routes, DNS and pings through the
@@ -23,3 +25,21 @@ device through.
 
 The fake gateway only speaks the SSL tunnel: it sends no ESP keys, so ESP is not
 covered.
+
+## Sign-in window
+
+`desktop_test.sh` runs `gpc-login` under Xvfb against the fake gateway and its
+identity provider: a password and second factor typed into the window, both
+SAML bindings, the three ways a result can come back, spoofed result headers
+from the provider, closing the window, a refused certificate, and whether web
+data is kept. It adds a user and a trusted CA, so it too needs a container:
+
+```sh
+mkdir -p /tmp/shots
+podman run --rm --security-opt label=disable -v "$PWD":/src:ro -v /tmp/shots:/shots gpc-integration \
+    sh -c 'cmake -S /src -B /tmp/build -G Ninja && ninja -C /tmp/build &&
+           /src/tests/integration/desktop_test.sh /tmp/build /shots'
+```
+
+(`shots` is optional and receives screenshots.) WebKit's own sandbox cannot
+start inside a container, so the test turns it off; a real installation keeps it.
