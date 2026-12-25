@@ -8,6 +8,9 @@ only; see tests/integration/README.md.
 SIGUSR1 drops every tunnel and rejects the cookie from then on, as a gateway
 ending the session would. After SIGUSR2, tunnel requests are never answered.
 
+It is also a portal listing two gateways, both itself. With --challenge, a
+password login asks for a second factor (MFA_CODE).
+
 With --saml, sign-in goes through an identity provider on its own port (and
 certificate): a password page, then a second factor, then back to the gateway's
 ACS, which reports the result the way --saml-result says.
@@ -28,6 +31,7 @@ USER, PASSWORD = "alice", "secret123"
 AUTHCOOKIE = "0123456789abcdef0123456789abcdef"
 PRELOGIN_COOKIE, SAML_USER, MFA_CODE = "prelogin-7c1e9a", "carol", "246810"
 saml = argparse.Namespace(mode="off", result="headers", idp="", acs="")
+challenge = argparse.Namespace(on=False, address="")
 CLIENT_IP, TUNNEL_PEER = "10.9.8.7", "10.9.8.1"
 INTRANET_NAME = "intranet.corp.example"
 MAGIC = 0x1A2B3C4D
@@ -145,6 +149,15 @@ class Handler(socketserver.BaseRequestHandler):
         cookie_ok = not revoked.is_set() and \
             (form.get("authcookie") or query.get("authcookie")) == AUTHCOOKIE
 
+        if url.path == "/global-protect/getconfig.esp":
+            if (form.get("user"), form.get("passwd")) != (USER, PASSWORD):
+                return self.reply(512, "Invalid username or password", "text/plain")
+            entries = "".join(
+                f"<entry name=\"{challenge.address}\"><description>{name}</description>"
+                f"<priority-rule><entry name=\"Any\"><priority>{priority}</priority></entry>"
+                "</priority-rule></entry>" for name, priority in (("East", 2), ("West", 1)))
+            return self.reply(200, "<policy><gateways><external><list>" + entries +
+                              "</list></external></gateways></policy>")
         if url.path.endswith("/prelogin.esp"):
             self.reply(200, "<prelogin-response><status>Success</status><region>US</region>" +
                        saml_prelogin() + "</prelogin-response>")
@@ -153,8 +166,12 @@ class Handler(socketserver.BaseRequestHandler):
         elif url.path == "/ssl-vpn/login.esp":
             if saml.mode == "off":
                 user = form.get("user")
-                if (user, form.get("passwd")) != (USER, PASSWORD):
+                answered = challenge.on and form.get("inputStr") == "step2"
+                if (user, form.get("passwd")) != (USER, MFA_CODE if answered else PASSWORD):
                     return self.reply(512, "Invalid username or password", "text/plain")
+                if challenge.on and not answered:
+                    return self.reply(200, "<challenge><respmsg>Enter the code from your phone"
+                                           "</respmsg><inputstr>step2</inputstr></challenge>")
             else:
                 user = form.get("user")
                 if (user, form.get("prelogin-cookie")) != (SAML_USER, PRELOGIN_COOKIE):
@@ -326,7 +343,9 @@ def main():
     parser.add_argument("--idp-port", type=int, default=8444)
     parser.add_argument("--idp-cert")
     parser.add_argument("--idp-key")
+    parser.add_argument("--challenge", action="store_true")
     args = parser.parse_args()
+    challenge.on, challenge.address = args.challenge, f"{args.listen}:{args.port}"
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(args.cert, args.key)
     signal.signal(signal.SIGUSR1, drop_tunnels)
