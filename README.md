@@ -1,8 +1,8 @@
 # gpc-cpp
 
-A GlobalProtect client in C++: portal and gateway sign-in (password, second
-factor, or SAML through your browser), then the VPN itself, through
-NetworkManager or libopenconnect. It has **not been tested against a real
+A GlobalProtect client in C++ for Linux: a GNOME app (`gpc`) and a command-line
+client (`gpclient`). Portal and gateway sign-in (password, second factor, or
+SAML), then the VPN itself, through NetworkManager or libopenconnect. It has **not been tested against a real
 GlobalProtect deployment** (see "Notes & limitations").
 
 ```sh
@@ -51,7 +51,7 @@ is visible in the audit trail (the demo does this).
 
 ```sh
 # Fedora. The last two lines are optional: the tunnel backends, then the
-# sign-in window (gpc-login).
+# app and sign-in window (gpc, gpc-login).
 sudo dnf install gcc-c++ cmake ninja-build openssl-devel libcurl-devel \
     openconnect-devel NetworkManager-libnm-devel vpnc-script \
     gtk4-devel libadwaita-devel webkitgtk6.0-devel
@@ -92,7 +92,7 @@ src/         implementation + internal POSIX socket helpers (net_common.*)
 tests/       one binary per area + tiny assertion framework (test_framework.h)
 examples/    gp_auth_demo — wires the whole flow together
 apps/        gpclient — end-to-end client binary (Wave H)
-             gpc-login — the SAML sign-in window (src/desktop/)
+             gpc, gpc-login — the GNOME app and sign-in window (src/desktop/)
 ```
 
 ## Notes & limitations
@@ -235,6 +235,28 @@ Unit tests use fake transports: `test_tunnel_client` covers endpoint validation,
 metadata parsing, the certificate callback and the client's state, and
 `test_client_flow` what happens when a tunnel fails or drops.
 `tests/integration/` drives the real backends end to end.
+
+## GNOME app (`gpc`)
+
+A GTK 4 / libadwaita app over `ClientFlow`, through `SessionController` (which
+runs a session on its own thread and has no toolkit code).
+
+- Enter a portal or gateway; the app asks the server how to sign in, then asks
+  you for what it needs: password and second factor in dialogs, a portal's
+  gateway from a list, SAML in its own sign-in window (or your browser, whose
+  `globalprotectcallback:` link it can receive or you can paste).
+- Shows the gateway, user, VPN address and when the session expires, and sends a
+  notification when the tunnel drops or the session expires.
+- Closing the window while connected keeps the VPN up in the background; open
+  the app again to see or end it. No system tray is needed.
+- Runs as you, never as root: NetworkManager brings up the VPN. It trusts the
+  system's certificate authorities only (use `gpclient` for `--ca-bundle` or
+  `--pin-cert`).
+- Settings are kept in `~/.config/gpc/settings.ini`; never a password or cookie.
+  `GPC_VERBOSE=1` traces to stderr.
+
+GNOME shows the app's notifications, and can hand it `globalprotectcallback:`
+links, once its desktop entry is installed (`cmake --install`, or the package).
 
 ## End-to-end client flow (`gp::client`) and `gpclient`
 

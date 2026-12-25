@@ -42,6 +42,7 @@ add_library(gpcore STATIC
   src/tunnel_client.cpp
   src/tls_probe.cpp
   src/client_flow.cpp
+  src/session_controller.cpp
 )
 target_include_directories(gpcore PUBLIC include)
 # Internal POSIX helpers are exposed to tests and the demo only.
@@ -119,6 +120,7 @@ set(GP_TESTS
   test_tunnel_client
   test_client_flow
   test_tls_probe
+  test_session_controller
 )
 
 foreach(t ${GP_TESTS})
@@ -150,4 +152,7 @@ if(HAVE_DESKTOP)
   target_link_libraries(gpdesktop PUBLIC gpcore PkgConfig::DESKTOP)
   add_executable(gpc-login apps/gpc_login.cpp)
   target_link_libraries(gpc-login PRIVATE gpdesktop)
+  # The GNOME app: it connects through the tunnel backends.
+  add_executable(gpc apps/gpc.cpp src/desktop/app.cpp src/desktop/settings.cpp)
+  target_link_libraries(gpc PRIVATE gpdesktop gpbackends)
 endif()
