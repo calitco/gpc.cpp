@@ -128,6 +128,12 @@ add_executable(test_backends tests/test_backends.cpp)
 target_link_libraries(test_backends PRIVATE gpbackends)
 add_test(NAME test_backends COMMAND test_backends)
 
+# Used by tests/integration against a fake gateway; not a ctest.
+if(HAVE_OPENCONNECT OR HAVE_LIBNM)
+  add_executable(transport_check tests/integration/transport_check.cpp)
+  target_link_libraries(transport_check PRIVATE gpbackends)
+endif()
+
 # The command-line client, with whichever tunnel backends were found.
 add_executable(gpclient apps/gpclient.cpp)
 target_link_libraries(gpclient PRIVATE gpbackends)

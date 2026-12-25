@@ -1,0 +1,8 @@
+# Build and tunnel-test environment; see README.md in this directory.
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False \
+        gcc-c++ cmake ninja-build pkgconf-pkg-config openssl openssl-devel libcurl-devel \
+        openconnect openconnect-devel vpnc-script \
+        NetworkManager NetworkManager-libnm-devel NetworkManager-openconnect \
+        systemd-resolved dbus-daemon iproute iputils procps-ng python3 \
+    && dnf clean all
