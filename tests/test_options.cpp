@@ -1,5 +1,8 @@
 #include <gp/security_options.h>
 
+#include <string>
+#include <vector>
+
 #include "test_framework.h"
 
 using gp::SecurityOptions;
@@ -98,6 +101,29 @@ TEST(options, limits_cannot_be_disabled) {
             CHECK(err.find(flag) != std::string::npos);
         }
     }
+}
+
+TEST(options, tls_arguments_reproduce_the_policy) {
+    gp::SecurityOptions o;
+    CHECK(o.tls_arguments().empty());
+    o.allow_insecure_tls = true;
+    o.pinned_gateway_cert_sha256 = "aa:bb";
+    o.ca_bundle_path = "/etc/ca.pem";
+    o.check_crl = true;
+    o.crl_bundle_path = "/etc/crl.pem";
+    std::vector<std::string> args = {"helper"};
+    for (auto& a : o.tls_arguments())
+        args.push_back(a);
+    std::vector<char*> argv;
+    for (auto& a : args)
+        argv.push_back(a.data());
+    gp::SecurityOptions back;
+    CHECK(gp::SecurityOptions::from_args(static_cast<int>(argv.size()), argv.data(), back));
+    CHECK(back.allow_insecure_tls);
+    CHECK(back.pinned_gateway_cert_sha256 == o.pinned_gateway_cert_sha256);
+    CHECK(back.ca_bundle_path == o.ca_bundle_path);
+    CHECK(back.check_crl);
+    CHECK(back.crl_bundle_path == o.crl_bundle_path);
 }
 
 int main() {

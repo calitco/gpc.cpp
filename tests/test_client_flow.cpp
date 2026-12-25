@@ -399,6 +399,23 @@ TEST(clientflow, args_tunnel_backend) {
     }
 }
 
+TEST(clientflow, args_login_window) {
+    ClientConfig cfg;
+    std::string err;
+    CHECK(parse_args({"gpclient", "--portal", "p", "--embedded-login", "--remember-login"}, cfg,
+                     &err));
+    CHECK(cfg.browser_auth);
+    CHECK_EQ(cfg.login_window, std::string("gpc-login"));
+    CHECK(cfg.remember_login);
+    ClientConfig other;
+    CHECK(parse_args({"gpclient", "--portal", "p", "--login-window", "/x/y"}, other, &err));
+    CHECK_EQ(other.login_window, std::string("/x/y"));
+    ClientConfig stray;
+    CHECK(!parse_args({"gpclient", "--portal", "p", "--browser-auth", "--remember-login"}, stray,
+                      &err));
+    CHECK(err.find("--remember-login") != std::string::npos);
+}
+
 TEST(clientflow, args_of_the_old_protocol_are_refused) {
     for (const char* gone : {"--callback-return-path", "--callback-field"}) {
         ClientConfig cfg;
@@ -901,6 +918,86 @@ TEST(clientflow, browser_auth_honours_the_redirect_allowlist) {
         CHECK(err.find("--allow-redirect-host") != std::string::npos);
         CHECK(err.find("SAMLRequest=abc") == std::string::npos);
     }
+}
+
+// A login window standing in for gpc-login: records its arguments and URL, then
+// does what `script` says.
+std::string fake_window(const TempDir& dir, const std::string& script) {
+    const std::string path = dir.path + "/window.sh";
+    FILE* f = std::fopen(path.c_str(), "w");
+    REQUIRE(f != nullptr);
+    std::fprintf(f, "#!/bin/sh\necho \"$@\" > %s/args\nread url\necho \"$url\" > %s/url\n%s\n",
+                 dir.path.c_str(), dir.path.c_str(), script.c_str());
+    std::fclose(f);
+    REQUIRE(::chmod(path.c_str(), 0700) == 0);
+    return path;
+}
+
+std::string read_file(const std::string& path) {
+    std::string out;
+    if (FILE* f = std::fopen(path.c_str(), "r")) {
+        char buf[4096];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0)
+            out.append(buf, n);
+        std::fclose(f);
+    }
+    return out;
+}
+
+TEST(clientflow, login_window_delivers_the_link) {
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.security.ca_bundle_path = "/nonexistent-ca.pem";
+    cfg.remember_login = true;
+    // It may print other things first; the link is taken when it appears.
+    cfg.login_window =
+        fake_window(dir, "echo warming up\nsleep 0.3\necho '" + good_link() + "'\nexec sleep 30");
+    auto flow = flow_for(cfg);
+    std::string err;
+    ClientFlow::SignInPage shown;
+    const auto t0 = std::chrono::steady_clock::now();
+    REQUIRE(flow->run_browser_auth(
+        nullptr, [&](const ClientFlow::SignInPage& page) { shown = page; }, &err));
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(8));
+    CHECK(shown.window);
+    CHECK_EQ(shown.server_url, server.base_url());
+    CHECK_EQ(read_file(dir.path + "/url"), shown.auth_page_url + "\n");
+    CHECK_EQ(read_file(dir.path + "/args"),
+             "--server " + server.base_url() + " --ca-bundle /nonexistent-ca.pem --remember\n");
+    CHECK_EQ(server.last("/ssl-vpn/login.esp").field("prelogin-cookie"),
+             std::string(FakeGlobalProtect::kPreloginCookie));
+}
+
+TEST(clientflow, closing_or_losing_the_login_window_cancels) {
+    for (const auto& [script, message] :
+         std::vector<std::pair<std::string, std::string>>{{"exit 2", "window was closed"},
+                                                          {"exit 1", "window failed (exit 1)"},
+                                                          {"kill -9 $$", "window failed"},
+                                                          {"echo hello; exit 0", "exit 0"}}) {
+        FakeGlobalProtect server;
+        server.gateway_saml = "REDIRECT";
+        REQUIRE(server.start());
+        TempDir dir;
+        ClientConfig cfg = make_cfg(server, dir);
+        cfg.login_window = fake_window(dir, script);
+        std::string err;
+        CHECK(!flow_for(cfg)->run_browser_auth(nullptr, nullptr, &err));
+        CHECK(err.find(message) != std::string::npos);
+        CHECK_EQ(server.count("/ssl-vpn/login.esp"), 0);
+    }
+    FakeGlobalProtect server;
+    server.gateway_saml = "REDIRECT";
+    REQUIRE(server.start());
+    TempDir dir;
+    ClientConfig cfg = make_cfg(server, dir);
+    cfg.login_window = "/nonexistent/gpc-login";
+    std::string err;
+    CHECK(!flow_for(cfg)->run_browser_auth(nullptr, nullptr, &err));
+    CHECK(err.find("cannot run the sign-in window") != std::string::npos);
 }
 
 TEST(clientflow, interrupted_cancels_the_browser_wait) {

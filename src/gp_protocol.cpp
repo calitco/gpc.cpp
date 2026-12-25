@@ -8,7 +8,9 @@
 #include <climits>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 
+#include "gp/html_escape.h"
 #include "gp/html_form.h"
 #include "gp/random.h"
 
@@ -105,6 +107,64 @@ bool parse_script_reply(const std::string& s, Reply* r) {
     r->message = message;
     r->input_str = input;
     return true;
+}
+
+std::string base64_encode(const std::string& in) {
+    static const char* abc = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    unsigned buffer = 0;
+    int bits = 0;
+    for (const unsigned char c : in) {
+        buffer = ((buffer << 8) | c) & 0xffffff;
+        bits += 8;
+        while (bits >= 6) {
+            bits -= 6;
+            out += abc[(buffer >> bits) & 63];
+        }
+    }
+    if (bits > 0)
+        out += abc[(buffer << (6 - bits)) & 63];
+    while (out.size() % 4)
+        out += '=';
+    return out;
+}
+
+// The sign-in result, whether it came as headers or as tags in a page.
+bool saml_fields(const std::function<std::string(const std::string&)>& value_of, SamlResult* out,
+                 std::string* err) {
+    if (value_of("saml-auth-status") != "1")
+        return fail(err, "the sign-in did not succeed");
+    SamlResult r;
+    r.username = value_of("saml-username");
+    r.field = "prelogin-cookie";
+    r.value = value_of(r.field);
+    if (r.value.empty() || r.value == "empty") {
+        r.field = "portal-userauthcookie";
+        r.value = value_of(r.field);
+    }
+    if (r.value == "empty")
+        r.value.clear();
+    if (r.username.empty() || r.value.empty())
+        return fail(err, "the sign-in result carries no user name or authentication cookie");
+    if (has_control_chars(r.username) || has_control_chars(r.value))
+        return fail(err, "control character in the sign-in result");
+    *out = std::move(r);
+    return true;
+}
+
+// scheme-independent host and port of an https URL; false for anything else.
+bool https_authority(const std::string& url, std::string* host, int* port) {
+    if (url.size() < 8 || !iequals(url.substr(0, 8), "https://"))
+        return false;
+    std::string authority = url.substr(8, url.find_first_of("/?#", 8) - 8);
+    if (authority.find('@') != std::string::npos)
+        return false;
+    size_t colon = authority.rfind(':');
+    if (colon != std::string::npos && authority.find(']', colon) != std::string::npos)
+        colon = std::string::npos;  // inside an IPv6 literal
+    *host = authority.substr(0, colon);
+    *port = colon == std::string::npos ? 443 : std::atoi(authority.c_str() + colon + 1);
+    return !host->empty() && *port > 0;
 }
 
 }  // namespace
@@ -551,7 +611,19 @@ bool parse_saml_callback(const std::string& link, SamlResult* out, std::string* 
         std::string page;
         if (!base64_decode(percent_decode(data, false), &page))
             return fail(err, "the link data is not valid base64");
-        auto tag = [&page](const std::string& name) {
+        return saml_result_from_page(page, out, err);
+    }
+    if (r.username.empty() || r.value.empty())
+        return fail(err, "the link carries no user name or authentication cookie");
+    if (has_control_chars(r.username) || has_control_chars(r.value))
+        return fail(err, "control character in the link");
+    *out = std::move(r);
+    return true;
+}
+
+bool saml_result_from_page(const std::string& page, SamlResult* out, std::string* err) {
+    return saml_fields(
+        [&page](const std::string& name) {
             const std::string open = "<" + name + ">";
             const size_t a = page.find(open);
             if (a == std::string::npos)
@@ -560,25 +632,33 @@ bool parse_saml_callback(const std::string& link, SamlResult* out, std::string* 
             if (b == std::string::npos)
                 return std::string();
             return html::decode_entities(trim(page.substr(a + open.size(), b - a - open.size())));
-        };
-        if (tag("saml-auth-status") != "1")
-            return fail(err, "the sign-in did not succeed");
-        r.username = tag("saml-username");
-        r.field = "prelogin-cookie";
-        r.value = tag(r.field);
-        if (r.value.empty() || r.value == "empty") {
-            r.field = "portal-userauthcookie";
-            r.value = tag(r.field);
-        }
-        if (r.value == "empty")
-            r.value.clear();
-    }
-    if (r.username.empty() || r.value.empty())
-        return fail(err, "the link carries no user name or authentication cookie");
-    if (has_control_chars(r.username) || has_control_chars(r.value))
-        return fail(err, "control character in the link");
-    *out = std::move(r);
-    return true;
+        },
+        out, err);
+}
+
+bool saml_result_from_headers(const std::map<std::string, std::string>& headers, SamlResult* out,
+                              std::string* err) {
+    return saml_fields(
+        [&headers](const std::string& name) {
+            const auto it = headers.find(name);
+            return it == headers.end() ? std::string() : trim(it->second);
+        },
+        out, err);
+}
+
+std::string saml_callback_link(const SamlResult& result) {
+    return "globalprotectcallback:" +
+           base64_encode("<saml-auth-status>1</saml-auth-status><saml-username>" +
+                         html::escape_text(result.username) + "</saml-username><" + result.field +
+                         ">" + html::escape_text(result.value) + "</" + result.field + ">");
+}
+
+bool same_server(const std::string& url, const std::string& server_url) {
+    std::string host, server_host;
+    int port = 0, server_port = 0;
+    return https_authority(url, &host, &port) &&
+           https_authority(server_url, &server_host, &server_port) && port == server_port &&
+           iequals(host, server_host);
 }
 
 }  // namespace gp::protocol

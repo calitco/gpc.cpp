@@ -346,6 +346,47 @@ TEST(protocol, parses_sign_in_links) {
     }
 }
 
+TEST(protocol, reads_a_sign_in_result_from_headers_or_page) {
+    SamlResult r;
+    std::string err;
+    REQUIRE(saml_result_from_headers({{"saml-auth-status", "1"},
+                                      {"saml-username", "al@x"},
+                                      {"prelogin-cookie", "C<1>&"},
+                                      {"portal-userauthcookie", "empty"}},
+                                     &r, &err));
+    CHECK_EQ(r.field, std::string("prelogin-cookie"));
+    CHECK_EQ(r.value, std::string("C<1>&"));
+    // Round trip through the link the client takes.
+    SamlResult again;
+    REQUIRE(parse_saml_callback(saml_callback_link(r), &again, &err));
+    CHECK_EQ(again.username, r.username);
+    CHECK_EQ(again.field, r.field);
+    CHECK_EQ(again.value, r.value);
+
+    REQUIRE(saml_result_from_page(
+        "<html><!-- <saml-auth-status>1</saml-auth-status><saml-username>u</saml-username>"
+        "<prelogin-cookie>empty</prelogin-cookie><portal-userauthcookie>p</portal-userauthcookie>"
+        " --></html>",
+        &r, &err));
+    CHECK_EQ(r.field, std::string("portal-userauthcookie"));
+    CHECK(!saml_result_from_page("<html>Please sign in</html>", &r, &err));
+    CHECK(!saml_result_from_headers(
+        {{"saml-auth-status", "-1"}, {"saml-username", "u"}, {"prelogin-cookie", "c"}}, &r, &err));
+    CHECK(!saml_result_from_headers({{"saml-auth-status", "1"}, {"saml-username", "u"}}, &r, &err));
+}
+
+TEST(protocol, same_server_means_the_same_https_host_and_port) {
+    CHECK(same_server("https://vpn.example.com/SAML20/SP/ACS", "https://VPN.example.com"));
+    CHECK(same_server("https://vpn.example.com:443/x", "https://vpn.example.com"));
+    CHECK(same_server("https://[fd00::1]:8443/", "https://[fd00::1]:8443"));
+    for (const char* other :
+         {"http://vpn.example.com/", "https://vpn.example.com:444/", "https://evil.example.com/",
+          "https://vpn.example.com.evil.example/", "https://vpn.example.com@evil.example/",
+          "https://evil.example/?u=https://vpn.example.com/", "data:text/html,x", ""}) {
+        CHECK(!same_server(other, "https://vpn.example.com"));
+    }
+}
+
 int main() {
     return gp::test::Registry::instance().run_all();
 }

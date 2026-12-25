@@ -76,6 +76,11 @@ struct ClientConfig {
     // Browser sign-in (SAML).
     bool browser_auth = false;  // --browser-auth
     std::string gui_program;    // --gui-program (optional GUI host)
+    // A program that carries out the sign-in in a window of its own, such as
+    // gpc-login: it reads the sign-in page's URL on stdin and prints the
+    // globalprotectcallback: link. Empty = the user's browser.
+    std::string login_window;     // --embedded-login, --login-window <path>
+    bool remember_login = false;  // --remember-login
 
     posture::CheckConfig posture_check;  // empty program == disabled
 
@@ -105,6 +110,8 @@ class ClientFlow {
     struct SignInPage {
         std::string auth_page_url;  // to open in the browser
         std::string callback_url;   // the sign-in link can be POSTed here
+        std::string server_url;     // the server being signed into
+        bool window = false;        // the login window is showing it
         // False: the server does not offer sign-in through the default browser,
         // so this may not end in a link.
         bool default_browser = true;

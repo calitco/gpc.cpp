@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -29,6 +30,9 @@ struct GuiConfig {
     std::vector<std::string> args;  // static args only — never the URL
     int timeout_ms = 30000;
     size_t max_stdout_bytes = 1 << 20;
+    // GuiProcess: keep the child's stdout for read_line() instead of passing
+    // it to the caller's stderr.
+    bool capture_output = false;
 };
 
 struct GuiResult {
@@ -45,7 +49,7 @@ struct GuiResult {
 GuiResult launch(const GuiConfig& cfg, const std::string& url);
 
 // A GUI host that keeps running while the caller waits for the sign-in to
-// finish. Its stdout goes to the caller's stderr.
+// finish. Its stdout goes to the caller's stderr, unless captured.
 class GuiProcess {
    public:
     // Start cfg.program, deliver `url` on its stdin and return at once; nullptr
@@ -57,10 +61,22 @@ class GuiProcess {
     GuiProcess& operator=(const GuiProcess&) = delete;
     // Ask the child to exit (SIGTERM), kill it after grace_ms, and reap it.
     void stop(int grace_ms = 2000);
+    // With capture_output: the next complete line the child has printed, if
+    // there is one. Never blocks.
+    std::optional<std::string> read_line();
+    // The exit status once the child has exited (128 + signal when killed). Its
+    // remaining output can still be read.
+    std::optional<int> exit_status();
 
    private:
-    explicit GuiProcess(pid_t pid) : pid_(pid) {}
+    GuiProcess(pid_t pid, int output_fd, size_t max_bytes)
+        : pid_(pid), output_fd_(output_fd), max_bytes_(max_bytes) {}
+    void drain_output();
     pid_t pid_ = -1;
+    std::optional<int> status_;
+    int output_fd_ = -1;
+    size_t max_bytes_ = 0;
+    std::string output_;  // captured, not yet returned by read_line()
 };
 
 }  // namespace gp::gui

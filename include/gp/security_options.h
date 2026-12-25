@@ -80,6 +80,10 @@ struct SecurityOptions {
     // Human-readable summary of every non-default (lenient) setting. Used to
     // log exactly which security guarantees were weakened and how.
     std::vector<std::string> describe_policy() const;
+
+    // The switches from_args() reads back as the same TLS policy, for a helper
+    // process that opens connections of its own (the sign-in window).
+    std::vector<std::string> tls_arguments() const;
 };
 
 }  // namespace gp

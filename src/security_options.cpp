@@ -150,6 +150,21 @@ int SecurityOptions::switch_arity(const std::string& arg) {
     return -1;
 }
 
+std::vector<std::string> SecurityOptions::tls_arguments() const {
+    std::vector<std::string> args;
+    if (allow_insecure_tls)
+        args.push_back("--ignore-tls-errors");
+    if (pinned_gateway_cert_sha256)
+        args.insert(args.end(), {"--pin-cert", *pinned_gateway_cert_sha256});
+    if (ca_bundle_path)
+        args.insert(args.end(), {"--ca-bundle", *ca_bundle_path});
+    if (check_crl)
+        args.push_back("--check-crl");
+    if (crl_bundle_path)
+        args.insert(args.end(), {"--crl-bundle", *crl_bundle_path});
+    return args;
+}
+
 std::vector<std::string> SecurityOptions::describe_policy() const {
     std::vector<std::string> notes;
     if (allow_insecure_tls)

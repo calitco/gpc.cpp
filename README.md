@@ -9,7 +9,8 @@ GlobalProtect deployment** (see "Notes & limitations").
 # Portal, password; a second factor is asked for if the server wants one.
 # Runs as you: NetworkManager brings up the VPN.
 gpclient --portal vpn.example.com --user alice --password-on-stdin
-# SAML sign-in in your browser.
+# SAML sign-in in a window of its own, or in your browser.
+gpclient --portal vpn.example.com --embedded-login
 gpclient --portal vpn.example.com --browser-auth
 # As root, libopenconnect brings it up instead.
 sudo gpclient --portal vpn.example.com --user alice --password-on-stdin
@@ -49,9 +50,11 @@ is visible in the audit trail (the demo does this).
 ## Build & test
 
 ```sh
-# Fedora: the last three are optional, one per tunnel backend.
+# Fedora. The last two lines are optional: the tunnel backends, then the
+# sign-in window (gpc-login).
 sudo dnf install gcc-c++ cmake ninja-build openssl-devel libcurl-devel \
-    openconnect-devel NetworkManager-libnm-devel vpnc-script
+    openconnect-devel NetworkManager-libnm-devel vpnc-script \
+    gtk4-devel libadwaita-devel webkitgtk6.0-devel
 cmake -B build -G Ninja            # prints which backends it found
 ninja -C build
 ctest --test-dir build --output-on-failure
@@ -59,9 +62,10 @@ ctest --test-dir build --output-on-failure
 ./build/gpclient --help            # the end-to-end client (Wave H)
 ```
 
-`-DGPC_OPENCONNECT=ON` and `-DGPC_NETWORKMANAGER=ON` fail the configuration
-when a backend's library is missing instead of leaving it out. The tunnel tests,
-which need a disposable container, are in `tests/integration/`.
+`-DGPC_OPENCONNECT=ON`, `-DGPC_NETWORKMANAGER=ON` and `-DGPC_DESKTOP=ON` fail
+the configuration when a library is missing instead of leaving that part out.
+The tunnel and sign-in window tests, which need a disposable container, are in
+`tests/integration/`.
 
 ## Formatting
 
@@ -88,6 +92,7 @@ src/         implementation + internal POSIX socket helpers (net_common.*)
 tests/       one binary per area + tiny assertion framework (test_framework.h)
 examples/    gp_auth_demo — wires the whole flow together
 apps/        gpclient — end-to-end client binary (Wave H)
+             gpc-login — the SAML sign-in window (src/desktop/)
 ```
 
 ## Notes & limitations
@@ -103,10 +108,11 @@ apps/        gpclient — end-to-end client binary (Wave H)
   OpenConnect and GlobalProtect-openconnect send and accept, and the client has
   been run against OpenConnect's fake GlobalProtect server. It has not been run
   against a real portal or gateway.
-- Not implemented: client certificates, HIP report submission (the client says
-  so when the gateway asks for one; a gateway that enforces it may restrict
-  access), and SAML for servers that do not allow sign-in through the default
-  browser (that needs an embedded web view).
+- Not implemented: client certificates and HIP report submission (the client
+  says so when the gateway asks for one; a gateway that enforces it may
+  restrict access).
+- The sign-in window is WebKitGTK; security keys (WebAuthn) may not work in it.
+  Use `--browser-auth` for those, if the server allows the default browser.
 - The tunnel is OpenConnect's (libopenconnect, or NetworkManager's OpenConnect
   plugin). A build with neither backend can only sign in (`--no-tunnel`).
 - `gp::http::HttpClient` uses libcurl easy handles per call; a pooled/multi
@@ -247,7 +253,7 @@ prelogin                 how does this server want you to sign in?
   |
   +-- password:          --password-on-stdin or --credentials-file; a second
   |                      factor is asked for on stdin
-  +-- SAML:              --browser-auth (see below)
+  +-- SAML:              --embedded-login or --browser-auth (see below)
   |
   v
 [--portal only]          portal getconfig -> gateway list; the best-ranked one
@@ -269,7 +275,7 @@ session                  checked every --check-interval-s until Ctrl-C or the
 
 A session that was opened is also logged out when a later step fails.
 
-SAML sign-in (`--browser-auth`):
+### SAML sign-in
 
 ```
 prelogin                 the server gives a URL (REDIRECT) or a form (POST)
@@ -277,21 +283,29 @@ prelogin                 the server gives a URL (REDIRECT) or a form (POST)
   +-> start CallbackListener   127.0.0.1, one-shot token path (H-1)
   +-> start AuthServer         one-shot local page that redirects to the URL, or
   |                            submits the form (rebuilt and escaped, H-2)
-  +-> [optional] --gui-program GUI host; its URL is delivered on stdin (H-3)
-  |
   v
-you sign in              the browser ends at a globalprotectcallback: link
-  |
-  v
-the link reaches gpclient: paste it into the terminal (not echoed), or POST it
-to the callback URL (wrong path -> 404, no payload -> 405, neither consuming
-the one-shot)
+--embedded-login         gpc-login shows that page and returns the result
+--browser-auth           you open it in your browser and paste the link it ends
+                         with (not echoed), or POST it to the callback URL
+                         (wrong path -> 404, no payload -> 405, neither
+                         consuming the one-shot)
 ```
 
-No handler for the `globalprotectcallback:` scheme is installed, so the browser
-cannot pass the link on by itself. Sign-in through the default browser also has
-to be allowed by the server's configuration; `gpclient` says when the server
-does not advertise it.
+**The sign-in window** (`gpc-login`, also usable through `--login-window
+<path>`) shows the provider's host in its title bar and takes the result only
+from the server being signed into (same https host and port): from its
+`saml-*`/`prelogin-cookie` response headers, the same tags in its page, or a
+`globalprotectcallback:` redirect. The provider's pages get the system's TLS
+checks; the server's certificate is also held to `--ca-bundle`, `--pin-cert` and
+`--check-crl`. Nothing is stored unless `--remember-login` is given (then the
+provider's cookies, under `~/.local/share/gpc`). Closing the window cancels the
+sign-in. It does not run as root; NetworkManager lets the client run as you.
+`--gui-program` is the older hook that only receives the page's URL.
+
+**Your own browser** (`--browser-auth`) only works when the server allows
+sign-in through the default browser (`gpclient` says when it does not advertise
+it), and no handler for the `globalprotectcallback:` scheme is installed yet, so
+the link has to be pasted.
 
 Security properties:
 
