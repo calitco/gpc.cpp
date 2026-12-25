@@ -172,6 +172,7 @@ struct ClientFlow::Impl {
     std::atomic<int> failures{0};
     std::atomic<bool> expired{false};
     std::atomic<bool> hip_needed{false};
+    std::atomic<bool> lost{false};
     std::mutex error_mu;
     std::string check_error;
 };
@@ -224,7 +225,7 @@ bool ClientFlow::run_posture(std::string* err) {
 bool ClientFlow::prepare(const TransportFactory& factory,
                          std::unique_ptr<tunnel::TunnelTransport>* transport, std::string* err) {
     auto& im = *impl_;
-    if (im.check_thread.joinable() && !im.expired.load()) {
+    if (im.check_thread.joinable() && !im.expired.load() && !im.lost.load()) {
         if (err)
             *err = "a session is already active; call stop() first";
         return false;
@@ -237,8 +238,8 @@ bool ClientFlow::prepare(const TransportFactory& factory,
         if (!*transport) {
             if (err)
                 *err =
-                    "tunnel: no transport backend available in this build "
-                    "(libopenconnect not compiled in); use --no-tunnel to stop at the endpoint";
+                    "tunnel: no tunnel backend is available; use --no-tunnel to sign in without "
+                    "one";
             return false;
         }
     }
@@ -257,6 +258,7 @@ bool ClientFlow::prepare(const TransportFactory& factory,
     im.failures.store(0);
     im.expired.store(false);
     im.hip_needed.store(false);
+    im.lost.store(false);
     return true;
 }
 
@@ -642,14 +644,26 @@ bool ClientFlow::finish(std::unique_ptr<tunnel::TunnelTransport> backend, std::s
 
 void ClientFlow::check_loop() {
     auto& im = *impl_;
+    using Clock = std::chrono::steady_clock;
     const auto interval = std::chrono::seconds(im.cfg.check_interval_s);
+    auto next_check = Clock::now() + interval;
     while (!im.check_stop.load()) {
         {
+            // The tunnel is looked at every second, the session less often.
             std::unique_lock<std::mutex> lk(im.check_mu);
-            im.check_cv.wait_for(lk, interval, [&] { return im.check_stop.load(); });
+            im.check_cv.wait_until(lk, std::min(next_check, Clock::now() + std::chrono::seconds(1)),
+                                   [&] { return im.check_stop.load(); });
         }
         if (im.check_stop.load())
             break;
+        if (im.tunnel && !im.tunnel->alive()) {
+            GP_TRACE("flow: the tunnel went down");
+            im.lost.store(true);
+            break;
+        }
+        if (Clock::now() < next_check)
+            continue;
+        next_check = Clock::now() + interval;
         // Failures are not fatal (the gateway may be briefly unreachable): they
         // are reported and retried on the next tick. An expired session cannot
         // be revived, so the loop ends there.
@@ -739,6 +753,10 @@ bool ClientFlow::hip_report_needed() const {
     return impl_->hip_needed.load();
 }
 
+bool ClientFlow::tunnel_lost() const {
+    return impl_->lost.load();
+}
+
 bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* err) {
     // Shared security switches first (unknown args are ignored by from_args).
     if (!SecurityOptions::from_args(argc, argv, out.security, err))
@@ -816,6 +834,26 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
             if (!v)
                 return false;
             out.tunnel_cfg.proto = v;
+            if (out.tunnel_cfg.proto != "ipsec" && out.tunnel_cfg.proto != "ssl")
+                return fail("invalid --tunnel-proto value: " + out.tunnel_cfg.proto +
+                            " (want ipsec or ssl)");
+        } else if (a == "--tunnel") {
+            const char* v = next_value("--tunnel");
+            if (!v)
+                return false;
+            if (!tunnel::parse_backend(v, &out.tunnel_backend))
+                return fail("invalid --tunnel value: " + std::string(v) +
+                            " (want auto, openconnect or networkmanager)");
+        } else if (a == "--vpnc-script") {
+            const char* v = next_value("--vpnc-script");
+            if (!v)
+                return false;
+            out.backend_options.vpnc_script = v;
+        } else if (a == "--interface") {
+            const char* v = next_value("--interface");
+            if (!v)
+                return false;
+            out.backend_options.interface_name = v;
         } else if (a == "--no-tunnel") {
             out.want_tunnel = false;
         } else if (a == "--browser-auth") {

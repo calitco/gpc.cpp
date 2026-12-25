@@ -44,6 +44,30 @@ bool split_url(const std::string& url, std::string& scheme, std::string& host) {
 
 }  // namespace
 
+const char* backend_name(Backend b) {
+    switch (b) {
+        case Backend::OpenConnect:
+            return "openconnect";
+        case Backend::NetworkManager:
+            return "networkmanager";
+        case Backend::Automatic:
+            break;
+    }
+    return "auto";
+}
+
+bool parse_backend(const std::string& name, Backend* out) {
+    if (name == "auto")
+        *out = Backend::Automatic;
+    else if (name == "openconnect")
+        *out = Backend::OpenConnect;
+    else if (name == "networkmanager" || name == "nm")
+        *out = Backend::NetworkManager;
+    else
+        return false;
+    return true;
+}
+
 bool validate_tunnel_config(const TunnelConfig& cfg, std::string* err) {
     auto fail = [&](const std::string& msg) {
         if (err)
@@ -75,8 +99,8 @@ bool validate_tunnel_config(const TunnelConfig& cfg, std::string* err) {
             "127.0.0.1 loopback test servers)");
     }
 
-    if (cfg.proto != "ipsec" && cfg.proto != "dtls")
-        return fail("unsupported tunnel protocol '" + cfg.proto + "' (want ipsec or dtls)");
+    if (cfg.proto != "ipsec" && cfg.proto != "ssl")
+        return fail("unsupported tunnel protocol '" + cfg.proto + "' (want ipsec or ssl)");
     return true;
 }
 
