@@ -43,3 +43,19 @@ podman run --rm --security-opt label=disable -v "$PWD":/src:ro -v /tmp/shots:/sh
 
 (`shots` is optional and receives screenshots.) WebKit's own sandbox cannot
 start inside a container, so the test turns it off; a real installation keeps it.
+
+## GNOME app
+
+`app_test.sh` drives `gpc` under Xvfb as an ordinary user, with NetworkManager:
+password and second factor, a portal's gateway list, SAML in the app's window
+and in a (recorded) browser, background operation, dropped tunnels, cancelling,
+quitting and ending the session. It clicks by position.
+
+```sh
+mkdir -p /tmp/shots
+podman run --rm --device /dev/net/tun --security-opt label=disable \
+    --cap-add=NET_ADMIN,NET_RAW,NET_BIND_SERVICE,SETPCAP \
+    -v "$PWD":/src:ro -v /tmp/shots:/shots gpc-integration \
+    sh -c 'cmake -S /src -B /tmp/build -G Ninja && ninja -C /tmp/build &&
+           /src/tests/integration/app_test.sh /tmp/build /shots'
+```
