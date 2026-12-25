@@ -204,14 +204,22 @@ NetworkManagerTransport::~NetworkManagerTransport() {
 }
 
 bool NetworkManagerTransport::usable(std::string* why) {
+    // A context of its own: the default one may belong to the caller's main
+    // loop, on another thread.
+    GMainContext* context = g_main_context_new();
+    g_main_context_push_thread_default(context);
     GError* error = nullptr;
     NMClient* client = nm_client_new(nullptr, &error);
-    if (!client) {
+    const bool running = client && nm_client_get_nm_running(client);
+    g_clear_object(&client);
+    while (g_main_context_iteration(context, FALSE)) {
+    }
+    g_main_context_pop_thread_default(context);
+    g_main_context_unref(context);
+    if (error) {
         *why = "cannot reach NetworkManager: " + take_message(error);
         return false;
     }
-    const bool running = nm_client_get_nm_running(client);
-    g_object_unref(client);
     if (!running) {
         *why = "NetworkManager is not running";
         return false;
