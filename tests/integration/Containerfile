@@ -1,8 +1,11 @@
-# Build and tunnel-test environment; see README.md in this directory.
+# Build, tunnel-test and desktop-test environment; see README.md in this directory.
 FROM registry.fedoraproject.org/fedora:45
 RUN dnf -y install --setopt=install_weak_deps=False \
         gcc-c++ cmake ninja-build pkgconf-pkg-config openssl openssl-devel libcurl-devel \
         openconnect openconnect-devel vpnc-script \
         NetworkManager NetworkManager-libnm-devel NetworkManager-openconnect \
         systemd-resolved dbus-daemon iproute iputils procps-ng python3 \
+        gtk4-devel libadwaita-devel webkitgtk6.0-devel \
+        xorg-x11-server-Xvfb xdotool ImageMagick dbus-x11 mesa-dri-drivers \
+        dejavu-sans-fonts adwaita-icon-theme \
     && dnf clean all
