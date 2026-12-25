@@ -501,6 +501,7 @@ bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInH
     };
     // The one-shot servers last as long as this sign-in.
     std::unique_ptr<gui::GuiProcess> gui_host;
+    std::unique_ptr<gui::GuiProcess> window;
     struct Servers {
         Impl& im;
         ~Servers() {
@@ -557,6 +558,21 @@ bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInH
             GP_TRACE("flow: browser auth: could not run the GUI program");
     }
 
+    const std::string server_url = im.gw->config().base_url;
+    if (!im.cfg.login_window.empty()) {
+        gui::GuiConfig g;
+        g.program = im.cfg.login_window;
+        g.args = {"--server", server_url};
+        for (auto& a : im.cfg.security.tls_arguments())
+            g.args.push_back(std::move(a));
+        if (im.cfg.remember_login)
+            g.args.push_back("--remember");
+        g.capture_output = true;
+        window = gui::GuiProcess::start(g, im.auth_server->url());
+        if (!window)
+            return fail("cannot run the sign-in window (" + im.cfg.login_window + ")");
+    }
+
     // Both servers are up: hand the URLs to the caller (the CLI prints them;
     // tests use this to drive a simulated browser) before blocking.
     if (on_sign_in) {
@@ -565,6 +581,8 @@ bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInH
         info.callback_url =
             "http://127.0.0.1:" + std::to_string(im.callback->port()) + im.callback->url_path();
         info.default_browser = prelogin.saml_default_browser;
+        info.server_url = server_url;
+        info.window = window != nullptr;
         on_sign_in(info);
     }
 
@@ -580,6 +598,23 @@ bool ClientFlow::browser_round(const protocol::Prelogin& prelogin, const SignInH
             if (auto pasted = im.cfg.poll_sign_in_link()) {
                 link = std::move(*pasted);
                 break;
+            }
+        }
+        if (window) {
+            // Read the status first: the link may be printed just before exit.
+            const std::optional<int> status = window->exit_status();
+            while (auto line = window->read_line()) {
+                if (line->rfind("globalprotectcallback:", 0) == 0) {
+                    link = std::move(*line);
+                    break;
+                }
+            }
+            if (!link.empty())
+                break;
+            if (status) {
+                return fail(*status == 2 ? "browser auth: the sign-in window was closed"
+                                         : "browser auth: the sign-in window failed (exit " +
+                                               std::to_string(*status) + ")");
             }
         }
         if (interrupted(err))
@@ -858,6 +893,17 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
             out.want_tunnel = false;
         } else if (a == "--browser-auth") {
             out.browser_auth = true;
+        } else if (a == "--embedded-login") {
+            out.login_window = "gpc-login";
+            out.browser_auth = true;
+        } else if (a == "--login-window") {
+            const char* v = next_value("--login-window");
+            if (!v)
+                return false;
+            out.login_window = v;
+            out.browser_auth = true;
+        } else if (a == "--remember-login") {
+            out.remember_login = true;
         } else if (a == "--gui-program") {
             const char* v = next_value("--gui-program");
             if (!v)
@@ -896,6 +942,8 @@ bool parse_gpclient_args(int argc, char** argv, ClientConfig& out, std::string* 
         return fail("give exactly one of --portal <host> and --gateway <host>");
     if (have_gateway && !out.portal_gateway.empty())
         return fail("--portal-gateway only applies to --portal");
+    if (out.remember_login && out.login_window.empty())
+        return fail("--remember-login only applies to --embedded-login");
     // Default origin unless --base-url was given explicitly.
     if (out.gateway.base_url.empty())
         out.gateway.base_url = "https://" + out.gateway.gateway_host;

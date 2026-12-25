@@ -14,6 +14,7 @@
 // asks NetworkManager to (gp/tunnel_backends.h). If neither is possible it says
 // so before reading any credential. --no-tunnel signs in and keeps the session
 // without one.
+#include <limits.h>
 #include <poll.h>
 #include <termios.h>
 #include <unistd.h>
@@ -162,6 +163,11 @@ void print_usage() {
            "(username\\npassword\\n)\n"
            "  --browser-auth                      SAML sign-in in your browser; paste the\n"
            "                                       globalprotectcallback: link it ends with\n"
+           "  --embedded-login                    SAML sign-in in a window of its own\n"
+           "                                       (gpc-login); --login-window <path> for "
+           "another\n"
+           "  --remember-login                    keep the sign-in window's cookies for next "
+           "time\n"
            "A second factor, if the server asks for one, is read from stdin.\n"
            "\n"
            "options:\n"
@@ -200,6 +206,24 @@ void print_usage() {
            "  --allow-insecure-key-file           LENIENT: relax 0600 checks on secret files\n"
            "  --http-connect-timeout-s <n> / --http-total-timeout-s <n> / --max-http-response "
            "<n>\n";
+}
+
+// gpc-login next to this program (a build tree), else where it is installed.
+std::string find_login_window() {
+    char self[PATH_MAX] = {};
+    const ssize_t n = ::readlink("/proc/self/exe", self, sizeof self - 1);
+    if (n > 0) {
+        std::string path(self, static_cast<size_t>(n));
+        path = path.substr(0, path.rfind('/')) + "/gpc-login";
+        if (::access(path.c_str(), X_OK) == 0)
+            return path;
+    }
+#ifdef GPC_LIBEXEC_DIR
+    const std::string installed = GPC_LIBEXEC_DIR "/gpc-login";
+    if (::access(installed.c_str(), X_OK) == 0)
+        return installed;
+#endif
+    return "";
 }
 
 gp::client::ClientFlow::TransportFactory backend_factory(const gp::client::ClientConfig& cfg) {
@@ -251,6 +275,24 @@ int main(int argc, char** argv) {
     for (const auto& note : cfg.security.describe_policy())
         std::cout << "[policy] " << note << "\n";
 
+    if (!cfg.login_window.empty()) {
+        // A browser engine must not run as root; NetworkManager lets the
+        // client run as you.
+        if (::geteuid() == 0) {
+            std::cerr << "gpclient: the sign-in window does not run as root; run gpclient as "
+                         "your user\n";
+            return 1;
+        }
+        if (cfg.login_window == "gpc-login") {
+            cfg.login_window = find_login_window();
+            if (cfg.login_window.empty()) {
+                std::cerr << "gpclient: gpc-login is not installed (build with the desktop "
+                             "libraries, or use --browser-auth)\n";
+                return 1;
+            }
+        }
+    }
+
     // Before any credential is asked for: can a tunnel be set up at all?
     gp::tunnel::Backend backend = gp::tunnel::Backend::Automatic;
     if (cfg.want_tunnel) {
@@ -273,12 +315,15 @@ int main(int argc, char** argv) {
         quiet_paste.reset();
         return ask_second_factor(prompt);
     };
-    cfg.poll_sign_in_link = [&links, &quiet_paste] {
-        auto link = links.poll();
-        if (link)
-            quiet_paste.reset();
-        return link;
-    };
+    // A link is pasted only when the browser is the user's own.
+    if (cfg.login_window.empty()) {
+        cfg.poll_sign_in_link = [&links, &quiet_paste] {
+            auto link = links.poll();
+            if (link)
+                quiet_paste.reset();
+            return link;
+        };
+    }
     auto flow = gp::client::ClientFlow::create(cfg, &err);
     if (!flow) {
         std::cerr << "gpclient: " << err << "\n";
@@ -294,6 +339,11 @@ int main(int argc, char** argv) {
         ok = flow->run_browser_auth(
             backend_factory(cfg),
             [&quiet_paste](const gp::client::ClientFlow::SignInPage& page) {
+                if (page.window) {
+                    std::cout << "[auth] sign in to " << page.server_url
+                              << " in the window that opened\n";
+                    return;
+                }
                 std::cout << "[auth] open in your browser: " << page.auth_page_url << "\n"
                           << "[auth] then paste the globalprotectcallback: link here (input is "
                              "hidden),\n"

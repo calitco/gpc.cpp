@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstddef>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -137,5 +138,15 @@ struct SamlResult {
 // The "globalprotectcallback:..." link that a browser sign-in ends with. Errors
 // never quote the link.
 bool parse_saml_callback(const std::string& link, SamlResult* out, std::string* err);
+
+// A sign-in window sees the result on the server's response to the identity
+// provider instead: in headers (names lowercased), or in tags in the page.
+bool saml_result_from_headers(const std::map<std::string, std::string>& headers, SamlResult* out,
+                              std::string* err);
+bool saml_result_from_page(const std::string& page, SamlResult* out, std::string* err);
+// The result as a sign-in link, the form the client accepts.
+std::string saml_callback_link(const SamlResult& result);
+// True if `url` is an https URL on the same host and port as `server_url`.
+bool same_server(const std::string& url, const std::string& server_url);
 
 }  // namespace gp::protocol

@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(globalprotect_cpp CXX)
 
+include(GNUInstallDirs)
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -51,7 +53,8 @@ target_link_libraries(gpcore PUBLIC OpenSSL::SSL OpenSSL::Crypto CURL::libcurl)
 # AUTO builds a part when its libraries are present; ON requires them.
 set(GPC_OPENCONNECT AUTO CACHE STRING "libopenconnect tunnel backend (AUTO, ON, OFF)")
 set(GPC_NETWORKMANAGER AUTO CACHE STRING "NetworkManager tunnel backend (AUTO, ON, OFF)")
-set_property(CACHE GPC_OPENCONNECT GPC_NETWORKMANAGER PROPERTY STRINGS AUTO ON OFF)
+set(GPC_DESKTOP AUTO CACHE STRING "GTK sign-in window and app (AUTO, ON, OFF)")
+set_property(CACHE GPC_OPENCONNECT GPC_NETWORKMANAGER GPC_DESKTOP PROPERTY STRINGS AUTO ON OFF)
 find_package(PkgConfig)
 
 # gpc_optional(<result> <AUTO|ON|OFF> <prefix> <pkg-config modules>...)
@@ -72,7 +75,10 @@ endfunction()
 
 gpc_optional(HAVE_OPENCONNECT "${GPC_OPENCONNECT}" OPENCONNECT openconnect>=8.20)
 gpc_optional(HAVE_LIBNM "${GPC_NETWORKMANAGER}" LIBNM libnm>=1.20)
+gpc_optional(HAVE_DESKTOP "${GPC_DESKTOP}" DESKTOP
+             gtk4>=4.10 libadwaita-1>=1.5 webkitgtk-6.0>=2.40)
 message(STATUS "Tunnel backends: openconnect=${HAVE_OPENCONNECT} networkmanager=${HAVE_LIBNM}")
+message(STATUS "Desktop (GTK) parts: ${HAVE_DESKTOP}")
 
 add_library(gpbackends STATIC src/tunnel_backends.cpp)
 target_link_libraries(gpbackends PUBLIC gpcore)
@@ -137,3 +143,11 @@ endif()
 # The command-line client, with whichever tunnel backends were found.
 add_executable(gpclient apps/gpclient.cpp)
 target_link_libraries(gpclient PRIVATE gpbackends)
+target_compile_definitions(gpclient PRIVATE GPC_LIBEXEC_DIR="${CMAKE_INSTALL_FULL_LIBEXECDIR}")
+
+if(HAVE_DESKTOP)
+  add_library(gpdesktop STATIC src/desktop/login_view.cpp)
+  target_link_libraries(gpdesktop PUBLIC gpcore PkgConfig::DESKTOP)
+  add_executable(gpc-login apps/gpc_login.cpp)
+  target_link_libraries(gpc-login PRIVATE gpdesktop)
+endif()

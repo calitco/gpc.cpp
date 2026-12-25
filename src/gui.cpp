@@ -153,14 +153,58 @@ GuiResult launch(const GuiConfig& cfg, const std::string& url) {
 }
 
 std::unique_ptr<GuiProcess> GuiProcess::start(const GuiConfig& cfg, const std::string& url) {
-    const pid_t pid = spawn_with_url(cfg, url, STDERR_FILENO);
-    if (pid < 0)
+    int out_pipe[2] = {-1, -1};
+    if (cfg.capture_output && pipe2(out_pipe, O_CLOEXEC) != 0)
         return nullptr;
-    return std::unique_ptr<GuiProcess>(new GuiProcess(pid));
+    const pid_t pid = spawn_with_url(cfg, url, cfg.capture_output ? out_pipe[1] : STDERR_FILENO);
+    if (out_pipe[1] >= 0)
+        ::close(out_pipe[1]);
+    if (pid < 0) {
+        if (out_pipe[0] >= 0)
+            ::close(out_pipe[0]);
+        return nullptr;
+    }
+    if (out_pipe[0] >= 0)
+        fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
+    return std::unique_ptr<GuiProcess>(new GuiProcess(pid, out_pipe[0], cfg.max_stdout_bytes));
 }
 
 GuiProcess::~GuiProcess() {
     stop();
+    if (output_fd_ >= 0)
+        ::close(output_fd_);
+}
+
+void GuiProcess::drain_output() {
+    if (output_fd_ >= 0 && proc::drain(output_fd_, output_, max_bytes_)) {
+        ::close(output_fd_);
+        output_fd_ = -1;
+    }
+}
+
+std::optional<std::string> GuiProcess::read_line() {
+    drain_output();
+    const size_t end = output_.find('\n');
+    if (end == std::string::npos)
+        return std::nullopt;
+    std::string line = output_.substr(0, end);
+    output_.erase(0, end + 1);
+    return line;
+}
+
+std::optional<int> GuiProcess::exit_status() {
+    if (pid_ >= 0) {
+        int status = 0;
+        const pid_t r = waitpid(pid_, &status, WNOHANG);
+        if (r == 0 || (r < 0 && errno == EINTR))
+            return std::nullopt;
+        pid_ = -1;
+        if (r < 0)
+            status_ = 1;
+        else
+            status_ = WIFSIGNALED(status) ? 128 + WTERMSIG(status) : WEXITSTATUS(status);
+    }
+    return status_;
 }
 
 void GuiProcess::stop(int grace_ms) {
