@@ -209,14 +209,16 @@ http::HttpResponse GatewayClient::post(http::HttpClient& http, const std::string
     return res;
 }
 
-bool GatewayClient::prelogin(protocol::Interface which, bool browser, protocol::Prelogin* out,
+bool GatewayClient::prelogin(protocol::Interface which, SignInStyle style, protocol::Prelogin* out,
                              std::string* err) {
     std::string url = cfg_.base_url + "/" + protocol::interface_path(which) +
                       "/prelogin.esp?tmp=tmp&clientVer=4100&clientos=" + kClientOs;
     protocol::Fields fields;
-    if (browser) {
+    if (style == SignInStyle::Browser) {
         // 4 is what the Linux client sends to sign in with the default browser.
         fields = {{"default-browser", "4"}, {"cas-support", "yes"}};
+    } else if (style == SignInStyle::Window) {
+        fields = {{"cas-support", "yes"}};
     }
     http::HttpResponse res;
     for (int hop = 0;; ++hop) {

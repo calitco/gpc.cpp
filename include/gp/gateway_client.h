@@ -65,6 +65,13 @@ struct Challenge {
 
 enum class LoginStatus { Accepted, Challenge, Rejected, Failed };
 
+// How the caller would carry out a SAML sign-in, which prelogin advertises.
+enum class SignInStyle {
+    Password,  // none: password logins only
+    Browser,   // the user's browser, ending in a callback link
+    Window,    // a web view of the caller's own
+};
+
 class GatewayClient {
    public:
     // Opens (or creates) the cookie store at `cookie_dir`. Fails if the store
@@ -74,9 +81,8 @@ class GatewayClient {
                                                  const std::string& cookie_dir,
                                                  std::string* err = nullptr);
 
-    // With `browser`, asks for a SAML sign-in that ends in a default-browser
-    // callback link.
-    bool prelogin(protocol::Interface which, bool browser, protocol::Prelogin* out,
+    // How the server wants a sign-in, given how the caller can carry one out.
+    bool prelogin(protocol::Interface which, SignInStyle style, protocol::Prelogin* out,
                   std::string* err = nullptr);
 
     // Portal login. On Challenge, *challenge says what to ask; answer by
